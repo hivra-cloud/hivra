@@ -240,8 +240,9 @@ export async function POST(req: NextRequest) {
       targetAgent.operation_kind === "provision" &&
       (targetAgent.status === "provisioning" || targetAgent.status === "starting")
     ) {
-      const convergenceKey = `${agentId}:${operationId}`;
-      if (tryAcquireTerminalConvergenceSlot(convergenceKey)) {
+      const convergenceKey = `${agentId}:${operationId}:${stage}`;
+      const convergenceSlotToken = tryAcquireTerminalConvergenceSlot(convergenceKey);
+      if (convergenceSlotToken) {
         try {
           let memoizedContext: HivraAgentExecutionContext | null = null;
           const getExecutionContext = async (): Promise<HivraAgentExecutionContext> => {
@@ -319,7 +320,7 @@ export async function POST(req: NextRequest) {
             errorMessage: err instanceof Error ? err.message : String(err),
           });
         } finally {
-          releaseTerminalConvergenceSlot(convergenceKey);
+          releaseTerminalConvergenceSlot(convergenceKey, convergenceSlotToken);
         }
       }
     }

@@ -142,6 +142,7 @@ const MAX_TRACKED_TERMINAL_CONVERGENCES = 500;
 
 type TerminalConvergenceState = {
   inFlight: boolean;
+  ownerToken: symbol | null;
   lastCompletedAtMs: number | null;
 };
 
@@ -151,29 +152,49 @@ export function resetProvisionCallbackConvergenceGuardForTests(): void {
   terminalConvergenceState.clear();
 }
 
-export function tryAcquireTerminalConvergenceSlot(key: string, nowMs = Date.now()): boolean {
+export function tryAcquireTerminalConvergenceSlot(key: string, nowMs = Date.now()): symbol | null {
   const existing = terminalConvergenceState.get(key);
   if (existing) {
-    if (existing.inFlight) return false;
+    if (existing.inFlight) return null;
     if (
       existing.lastCompletedAtMs !== null &&
       nowMs >= existing.lastCompletedAtMs &&
       nowMs - existing.lastCompletedAtMs < TERMINAL_CONVERGENCE_COOLDOWN_MS
     ) {
-      return false;
+      return null;
     }
     terminalConvergenceState.delete(key);
   } else if (terminalConvergenceState.size >= MAX_TRACKED_TERMINAL_CONVERGENCES) {
-    const oldestKey = terminalConvergenceState.keys().next().value;
-    if (oldestKey !== undefined) terminalConvergenceState.delete(oldestKey);
+    let evictKey: string | undefined;
+    for (const [candidateKey, candidateState] of terminalConvergenceState.entries()) {
+      if (!candidateState.inFlight) {
+        evictKey = candidateKey;
+        break;
+      }
+    }
+    if (evictKey === undefined) return null;
+    terminalConvergenceState.delete(evictKey);
   }
-  terminalConvergenceState.set(key, { inFlight: true, lastCompletedAtMs: null });
-  return true;
+  const ownerToken = Symbol("terminal-convergence");
+  terminalConvergenceState.set(key, {
+    inFlight: true,
+    ownerToken,
+    lastCompletedAtMs: null,
+  });
+  return ownerToken;
 }
 
-export function releaseTerminalConvergenceSlot(key: string, nowMs = Date.now()): void {
-  if (terminalConvergenceState.has(key)) {
-    terminalConvergenceState.delete(key);
-  }
-  terminalConvergenceState.set(key, { inFlight: false, lastCompletedAtMs: nowMs });
+export function releaseTerminalConvergenceSlot(
+  key: string,
+  ownerToken: symbol,
+  nowMs = Date.now(),
+): void {
+  const existing = terminalConvergenceState.get(key);
+  if (!existing || existing.ownerToken !== ownerToken) return;
+  terminalConvergenceState.delete(key);
+  terminalConvergenceState.set(key, {
+    inFlight: false,
+    ownerToken: null,
+    lastCompletedAtMs: nowMs,
+  });
 }

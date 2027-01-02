@@ -27,18 +27,66 @@ import { supabaseAdmin } from "@/lib/supabase";
 
 const MAX_IN_FLIGHT_POST_READY_SEEDS = 500;
 const inFlightPostReadySeeds = new Map<string, Promise<boolean>>();
+const inFlightBootstrapLanes = new Map<string, { token: symbol; inputKey: string; promise: Promise<boolean> }>();
 
 export function resetInFlightPostReadySeedsForTests(): void {
   inFlightPostReadySeeds.clear();
+  inFlightBootstrapLanes.clear();
+}
+
+function isAgentEligibleForPostReadySeeding(agent: Record<string, unknown>): boolean {
+  return (
+    isAgentAwake(agent) &&
+    agent.status === "running" &&
+    (agent.desired_state === undefined || agent.desired_state === "running") &&
+    agent.operation_id == null &&
+    Boolean(agent.ip)
+  );
+}
+
+function bootstrapInputFingerprint(agent: Record<string, unknown>): string {
+  const llmConfig = readStoredLlmConfig(agent.llm_config);
+  return JSON.stringify([
+    (agent.updated_at as string | null) ?? null,
+    (agent.name as string | null) ?? null,
+    (agent.goal as string | null) ?? null,
+    (agent.context as string | null) ?? null,
+    (agent.personality as string | null) ?? null,
+    (agent.emoji as string | null) ?? null,
+    (agent.soul_prompt_id as string | null) ?? null,
+    llmConfig?.provider ?? null,
+    llmConfig?.mode ?? null,
+    llmConfig?.model ?? null,
+    llmConfig?.proxyKeyId ?? null,
+    llmConfig?.enabledAt ?? null,
+    Boolean(agent.llm_api_key_encrypted),
+  ]);
+}
+
+type NullableFilterQuery<T> = {
+  eq: (column: string, value: unknown) => T;
+  is: (column: string, value: null) => T;
+};
+
+function applyNullableColumnMatch<T extends NullableFilterQuery<T>>(
+  query: T,
+  agent: Record<string, unknown>,
+  column: string,
+): T {
+  if (!Object.prototype.hasOwnProperty.call(agent, column) || agent[column] === undefined) {
+    return query;
+  }
+  return agent[column] === null ? query.is(column, null) : query.eq(column, agent[column]);
 }
 
 export async function maybeSeedBootstrap(
   agent: Record<string, unknown>,
   userId: string,
   authority: HivraAgentExecutionContext,
+  options?: { laneToken?: symbol },
 ): Promise<boolean> {
   if (!supabaseAdmin) return false;
-  if (agent.status !== "running" || agent.bootstrapped_at || !agent.ip) return false;
+  if (!isAgentEligibleForPostReadySeeding(agent) || agent.bootstrapped_at) return false;
   let llm: BoxLlmPayload | null = null;
   const llmConfig = readStoredLlmConfig(agent.llm_config);
   if (llmConfig && typeof agent.llm_api_key_encrypted === "string" && agent.llm_api_key_encrypted) {
@@ -151,13 +199,14 @@ export async function maybeSeedBootstrap(
     try {
       const { data: liveRow, error: liveRowErr } = await supabaseAdmin
         .from("hivra_agents")
-        .select("status, desired_state, operation_id")
+        .select("status, desired_state, operation_id, sleep_state")
         .eq("id", agent.id as string)
         .eq("user_id", userId)
         .maybeSingle();
       if (
         liveRowErr ||
         !liveRow ||
+        !isAgentAwake(liveRow as Record<string, unknown>) ||
         liveRow.status !== "running" ||
         liveRow.desired_state !== "running" ||
         liveRow.operation_id != null
@@ -230,29 +279,48 @@ export async function maybeSeedBootstrap(
       });
     }
   }
-  const { error: bootStampErr } = await supabaseAdmin
+  if (options?.laneToken !== undefined) {
+    const activeLane = inFlightBootstrapLanes.get(`${userId}:${String(agent.id)}:bootstrap`);
+    if (!activeLane || activeLane.token !== options.laneToken) {
+      return false;
+    }
+  }
+  let bootStampQuery = supabaseAdmin
     .from("hivra_agents")
     .update({ bootstrapped_at: new Date().toISOString() })
     .eq("id", agent.id as string)
     .eq("user_id", userId)
     .eq("status", "running")
-    .eq("desired_state", "running");
+    .eq("desired_state", "running")
+    .is("operation_id", null)
+    .is("bootstrapped_at", null);
+  for (const col of ["name", "goal", "context", "personality", "emoji", "soul_prompt_id"]) {
+    bootStampQuery = applyNullableColumnMatch(bootStampQuery, agent, col);
+  }
+  const { data: bootStampRow, error: bootStampErr } = await bootStampQuery
+    .select("id")
+    .maybeSingle();
   if (bootStampErr) {
     log.warn("failed to persist bootstrapped_at timestamp", { source: "hivra/agent-bootstrap-upkeep", userId, agentId: String(agent.id), code: bootStampErr.code });
     return false;
   }
+  if (!bootStampRow) return false;
   await logHivraAgentEvent({ userId, event: "bootstrapped", agentId: agent.id as string, agentType: agent.type as string });
   return true;
 }
 
-export async function maybeSeedBankrSkills(
+async function seedBankrSkillsWithOutcome(
   agent: Record<string, unknown>,
   userId: string,
   authority: HivraAgentExecutionContext,
-): Promise<boolean> {
-  if (!supabaseAdmin) return false;
-  if (agent.status !== "running" || agent.bankr_skills_seeded_at || !agent.ip) return false;
-  if (!bankrSkillsDirForType(agent.type as string | null)) return false;
+): Promise<{ stamped: boolean; leaseLost: boolean }> {
+  if (!supabaseAdmin) return { stamped: false, leaseLost: false };
+  if (!isAgentEligibleForPostReadySeeding(agent) || agent.bankr_skills_seeded_at) {
+    return { stamped: false, leaseLost: false };
+  }
+  if (!bankrSkillsDirForType(agent.type as string | null)) {
+    return { stamped: false, leaseLost: false };
+  }
   const res = await seedBankrSkillsOntoBox(
     {
       id: String(agent.id),
@@ -262,18 +330,22 @@ export async function maybeSeedBankrSkills(
     },
     authority,
   );
-  if (!res.ok) return false;
-  const { error: bankrStampErr } = await supabaseAdmin
+  if (!res.ok) return { stamped: false, leaseLost: false };
+  const { data: bankrStampRow, error: bankrStampErr } = await supabaseAdmin
     .from("hivra_agents")
     .update({ bankr_skills_seeded_at: new Date().toISOString() })
     .eq("id", agent.id as string)
     .eq("user_id", userId)
     .eq("status", "running")
-    .eq("desired_state", "running");
+    .eq("desired_state", "running")
+    .is("operation_id", null)
+    .select("id")
+    .maybeSingle();
   if (bankrStampErr) {
     log.warn("failed to persist bankr_skills_seeded_at timestamp", { source: "hivra/agent-bootstrap-upkeep", userId, agentId: String(agent.id), code: bankrStampErr.code });
-    return false;
+    return { stamped: false, leaseLost: false };
   }
+  if (!bankrStampRow) return { stamped: false, leaseLost: true };
   await logHivraAgentEvent({
     userId,
     event: "bankr_skills_seeded",
@@ -281,7 +353,15 @@ export async function maybeSeedBankrSkills(
     agentType: agent.type as string,
     detail: { count: res.count },
   });
-  return true;
+  return { stamped: true, leaseLost: false };
+}
+
+export async function maybeSeedBankrSkills(
+  agent: Record<string, unknown>,
+  userId: string,
+  authority: HivraAgentExecutionContext,
+): Promise<boolean> {
+  return (await seedBankrSkillsWithOutcome(agent, userId, authority)).stamped;
 }
 
 export async function maybeSeedTemplateSkills(
@@ -290,7 +370,7 @@ export async function maybeSeedTemplateSkills(
   authority: HivraAgentExecutionContext,
 ): Promise<boolean> {
   if (!supabaseAdmin) return false;
-  if (agent.status !== "running" || agent.template_skills_seeded_at || !agent.ip) return false;
+  if (!isAgentEligibleForPostReadySeeding(agent) || agent.template_skills_seeded_at) return false;
   if (!bankrSkillsDirForType(agent.type as string | null)) return false;
   const skillIds = coerceSkillIds(agent.template_skills);
   if (skillIds.length === 0) return false;
@@ -305,17 +385,21 @@ export async function maybeSeedTemplateSkills(
     authority,
   );
   if (!res.ok) return false;
-  const { error: tmplStampErr } = await supabaseAdmin
+  const { data: tmplStampRow, error: tmplStampErr } = await supabaseAdmin
     .from("hivra_agents")
     .update({ template_skills_seeded_at: new Date().toISOString() })
     .eq("id", agent.id as string)
     .eq("user_id", userId)
     .eq("status", "running")
-    .eq("desired_state", "running");
+    .eq("desired_state", "running")
+    .is("operation_id", null)
+    .select("id")
+    .maybeSingle();
   if (tmplStampErr) {
     log.warn("failed to persist template_skills_seeded_at timestamp", { source: "hivra/agent-bootstrap-upkeep", userId, agentId: String(agent.id), code: tmplStampErr.code });
     return false;
   }
+  if (!tmplStampRow) return false;
   await logHivraAgentEvent({
     userId,
     event: "template_skills_seeded",
@@ -331,12 +415,7 @@ export function agentPostReadySeedNeeds(agent: Record<string, unknown>): {
   needsBankrSkills: boolean;
   needsTemplateSkills: boolean;
 } {
-  const awake = isAgentAwake(agent);
-  const runningWithIp =
-    awake &&
-    agent.status === "running" &&
-    agent.desired_state !== "deleted" &&
-    Boolean(agent.ip);
+  const runningWithIp = isAgentEligibleForPostReadySeeding(agent);
   const supportsBoxSkills = Boolean(bankrSkillsDirForType(agent.type as string | null));
   return {
     needsBootstrap: runningWithIp && agent.type !== "linux-desktop" && !agent.bootstrapped_at,
@@ -360,6 +439,11 @@ function runSingleFlightSeedLane(
 ): Promise<boolean> {
   const existing = inFlightPostReadySeeds.get(laneKey);
   if (existing) return existing;
+  // Never evict an active in-flight lane at the cap; execute untracked instead
+  // so existing mutual-exclusion entries remain intact.
+  if (inFlightPostReadySeeds.size >= MAX_IN_FLIGHT_POST_READY_SEEDS) {
+    return fn();
+  }
 
   const task = fn().finally(() => {
     if (inFlightPostReadySeeds.get(laneKey) === task) {
@@ -367,11 +451,41 @@ function runSingleFlightSeedLane(
     }
   });
 
-  if (inFlightPostReadySeeds.size >= MAX_IN_FLIGHT_POST_READY_SEEDS) {
-    const oldestKey = inFlightPostReadySeeds.keys().next().value;
-    if (oldestKey !== undefined) inFlightPostReadySeeds.delete(oldestKey);
-  }
   inFlightPostReadySeeds.set(laneKey, task);
+  return task;
+}
+
+function runBootstrapLane(
+  laneKey: string,
+  inputKey: string,
+  fn: (laneToken: symbol | undefined, waitedForPrevious: boolean) => Promise<boolean>,
+): Promise<boolean> {
+  const existing = inFlightBootstrapLanes.get(laneKey);
+  if (existing && existing.inputKey === inputKey) {
+    return existing.promise;
+  }
+  if (!existing && inFlightBootstrapLanes.size >= MAX_IN_FLIGHT_POST_READY_SEEDS) {
+    return fn(undefined, false);
+  }
+
+  const token = Symbol("bootstrap-lane");
+  const runAfterPrevious = existing
+    ? () => existing.promise.catch(() => false).then(() => fn(token, true))
+    : () => fn(token, false);
+  const entry = {
+    token,
+    inputKey,
+    promise: Promise.resolve(false),
+  };
+  const task = runAfterPrevious().finally(() => {
+    if (inFlightBootstrapLanes.get(laneKey) === entry) {
+      inFlightBootstrapLanes.delete(laneKey);
+    }
+  });
+  entry.promise = task;
+
+  inFlightBootstrapLanes.delete(laneKey);
+  inFlightBootstrapLanes.set(laneKey, entry);
   return task;
 }
 
@@ -383,7 +497,9 @@ function runSingleFlightSeedLane(
  * while Bankr skills strictly precede template skills (same skills directory).
  * Separate `:bootstrap` and `:skills` single-flight lanes per `(userId, agentId)`
  * let an in-flight skills-only run stay deduplicated without dropping a
- * concurrent onboarding re-bootstrap (`bootstrapped_at = null`).
+ * concurrent onboarding re-bootstrap (`bootstrapped_at = null`), and onboarding
+ * input changes chain sequentially behind an opaque lane token (re-verifying
+ * live row eligibility before executing) instead of coalescing onto stale inputs.
  */
 export async function runAgentPostReadySeedsOnce(
   agent: Record<string, unknown>,
@@ -396,16 +512,36 @@ export async function runAgentPostReadySeedsOnce(
   const lanePromises: Array<Promise<boolean>> = [];
 
   if (needsBootstrap) {
+    const inputKey = bootstrapInputFingerprint(agent);
     lanePromises.push(
-      runSingleFlightSeedLane(`${agentKey}:bootstrap`, () =>
-        maybeSeedBootstrap(agent, userId, context),
-      ),
+      runBootstrapLane(`${agentKey}:bootstrap`, inputKey, async (laneToken, waitedForPrevious) => {
+        let targetAgent = agent;
+        if (waitedForPrevious && supabaseAdmin) {
+          const { data: liveRow, error: liveErr } = await supabaseAdmin
+            .from("hivra_agents")
+            .select("*")
+            .eq("id", String(agent.id))
+            .eq("user_id", userId)
+            .maybeSingle();
+          if (liveErr || !liveRow) return false;
+          targetAgent = liveRow as Record<string, unknown>;
+          if (!isAgentEligibleForPostReadySeeding(targetAgent) || targetAgent.bootstrapped_at) {
+            return false;
+          }
+        }
+        return maybeSeedBootstrap(targetAgent, userId, context, { laneToken });
+      }),
     );
   }
   if (needsBankrSkills || needsTemplateSkills) {
     lanePromises.push(
       runSingleFlightSeedLane(`${agentKey}:skills`, async () => {
-        const bankrStamped = needsBankrSkills && await maybeSeedBankrSkills(agent, userId, context);
+        let bankrStamped = false;
+        if (needsBankrSkills) {
+          const outcome = await seedBankrSkillsWithOutcome(agent, userId, context);
+          bankrStamped = outcome.stamped;
+          if (outcome.leaseLost) return false;
+        }
         const templateStamped = needsTemplateSkills && await maybeSeedTemplateSkills(agent, userId, context);
         return bankrStamped || templateStamped;
       }),

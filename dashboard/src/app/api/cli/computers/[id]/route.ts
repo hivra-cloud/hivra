@@ -129,6 +129,7 @@ export async function GET(
         }
         return cachedCtx;
       };
+      let pollStopped = false;
       if (row.status === "provisioning") {
         try {
           const polled = await advanceProxmoxProvisionPoll(
@@ -139,6 +140,8 @@ export async function GET(
           );
           if ("agent" in polled) {
             row = polled.agent as Record<string, unknown>;
+            pollStopped = polled.stop === true;
+            cachedCtx = null;
           } else {
             observationError = polled.error.message;
           }
@@ -146,7 +149,14 @@ export async function GET(
           observationError = pollErr instanceof Error ? pollErr.message : "Could not check provisioning progress.";
         }
       }
-      if (isAgentAwake(row) && row.status === "running" && row.ip) {
+      if (
+        !pollStopped &&
+        isAgentAwake(row) &&
+        row.status === "running" &&
+        (row.desired_state === undefined || row.desired_state === "running") &&
+        row.operation_id == null &&
+        row.ip
+      ) {
         try {
           const seeded = await runAgentBootstrapUpkeep(row, resolved.userId, getExecCtx);
           if (seeded) {

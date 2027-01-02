@@ -21,6 +21,9 @@ const mockExecuteGvisor = jest.fn();
 const mockObserveGvisor = jest.fn();
 const mockMutateGvisor = jest.fn();
 const mockLaunchAgent = jest.fn();
+const mockAdvanceProxmoxProvisionPoll = jest.fn();
+const mockRunAgentBootstrapUpkeep = jest.fn();
+const mockResolveHivraAgentExecutionContext = jest.fn();
 const mockFrom = jest.fn();
 
 jest.mock("@clerk/nextjs/server", () => ({
@@ -93,6 +96,18 @@ import { POST as postExchangeCode } from "../auth/exchange-code/route";
 import { POST as postExchange } from "../auth/exchange/route";
 jest.mock("@/lib/hivra/launch-agent", () => ({
   launchHivraAgentForUser: (...args: unknown[]) => mockLaunchAgent(...args),
+}));
+
+jest.mock("@/lib/hivra/proxmox-provision-poll", () => ({
+  advanceProxmoxProvisionPoll: (...args: unknown[]) => mockAdvanceProxmoxProvisionPoll(...args),
+}));
+
+jest.mock("@/lib/hivra/agent-bootstrap-upkeep", () => ({
+  runAgentBootstrapUpkeep: (...args: unknown[]) => mockRunAgentBootstrapUpkeep(...args),
+}));
+
+jest.mock("@/lib/hivra/agent-execution-context", () => ({
+  resolveHivraAgentExecutionContext: (...args: unknown[]) => mockResolveHivraAgentExecutionContext(...args),
 }));
 
 import { GET as getComputers, POST as postLaunchComputer } from "../computers/route";
@@ -991,5 +1006,99 @@ describe("/api/cli/* routes", () => {
       expect.objectContaining({ slug: "proxy" }),
       { allowNameLookup: true, canExecuteCommands: false },
     );
+  });
+
+  it("honors polled.stop, desired_state/operation_id gates, and fresh execution context on GET /api/cli/computers/[id]", async () => {
+    const computerId = "00000000-0000-4000-8000-000000000088";
+    const mockLookup = (row: Record<string, unknown>) => {
+      const chain: Record<string, jest.Mock> = {};
+      for (const m of ["select", "eq", "neq"]) chain[m] = jest.fn(() => chain);
+      chain.maybeSingle = jest.fn().mockResolvedValue({ data: row, error: null });
+      mockFrom.mockReturnValueOnce(chain);
+    };
+
+    // 1. When advanceProxmoxProvisionPoll returns stop: true (lost atomic completion), skip runAgentBootstrapUpkeep.
+    mockResolveHubUserId.mockResolvedValueOnce({ userId: "user_1", authMethod: "cli_token", scopes: ["computers:read"] });
+    const provisioningRow = {
+      id: computerId,
+      name: "box-proxmox",
+      status: "provisioning",
+      desired_state: "running",
+      operation_id: "op-1",
+      type: "codex",
+      computer_substrate: "proxmox-kvm",
+      vmid: 1091,
+      ip: "10.253.0.91",
+      bootstrapped_at: null,
+    };
+    mockLookup(provisioningRow);
+    mockAdvanceProxmoxProvisionPoll.mockResolvedValueOnce({
+      agent: { ...provisioningRow, status: "running", operation_id: null },
+      stop: true,
+    });
+    const stoppedPollRes = await getComputerById(
+      new NextRequest(`https://hivra.cloud/api/cli/computers/${computerId}`),
+      { params: Promise.resolve({ id: computerId }) },
+    );
+    expect(stoppedPollRes.status).toBe(200);
+    expect(mockAdvanceProxmoxProvisionPoll).toHaveBeenCalledWith(
+      "user_1",
+      provisioningRow,
+      expect.any(Function),
+      { enableCallbackThrottle: true },
+    );
+    expect(mockRunAgentBootstrapUpkeep).not.toHaveBeenCalled();
+
+    // 2. Running rows with desired_state !== running or non-null operation_id skip runAgentBootstrapUpkeep.
+    for (const ineligiblePatch of [
+      { desired_state: "stopped", operation_id: null },
+      { desired_state: "deleted", operation_id: null },
+      { desired_state: "running", operation_id: "op-restore-2" },
+    ]) {
+      mockResolveHubUserId.mockResolvedValueOnce({ userId: "user_1", authMethod: "cli_token", scopes: ["computers:read"] });
+      mockLookup({
+        ...provisioningRow,
+        status: "running",
+        ...ineligiblePatch,
+      });
+      const res = await getComputerById(
+        new NextRequest(`https://hivra.cloud/api/cli/computers/${computerId}`),
+        { params: Promise.resolve({ id: computerId }) },
+      );
+      expect(res.status).toBe(200);
+    }
+    expect(mockRunAgentBootstrapUpkeep).not.toHaveBeenCalled();
+
+    // 3. When convergence wins (stop: false), runAgentBootstrapUpkeep resolves a fresh execution context on the converged row.
+    const convergedRow = {
+      ...provisioningRow,
+      status: "running",
+      desired_state: "running",
+      operation_id: null,
+      infrastructure_connection_revision: 4,
+    };
+    mockResolveHubUserId.mockResolvedValueOnce({ userId: "user_1", authMethod: "cli_token", scopes: ["computers:read"] });
+    mockLookup(provisioningRow);
+    mockLookup({ ...convergedRow, bootstrapped_at: "2027-01-02T05:10:00.000Z" });
+    mockResolveHivraAgentExecutionContext
+      .mockResolvedValueOnce({ kind: "self-managed", revision: 3 })
+      .mockResolvedValueOnce({ kind: "self-managed", revision: 4 });
+    mockAdvanceProxmoxProvisionPoll.mockImplementationOnce(async (_uid, _row, getCtx) => {
+      await getCtx();
+      return { agent: convergedRow, stop: false };
+    });
+    mockRunAgentBootstrapUpkeep.mockImplementationOnce(async (_row, _uid, getCtx) => {
+      const freshCtx = await getCtx();
+      expect(freshCtx).toEqual({ kind: "self-managed", revision: 4 });
+      return true;
+    });
+    const convergedRes = await getComputerById(
+      new NextRequest(`https://hivra.cloud/api/cli/computers/${computerId}`),
+      { params: Promise.resolve({ id: computerId }) },
+    );
+    expect(convergedRes.status).toBe(200);
+    expect((await convergedRes.json()).data.computer.bootstrapped).toBe(true);
+    expect(mockResolveHivraAgentExecutionContext).toHaveBeenCalledTimes(2);
+    expect(mockResolveHivraAgentExecutionContext).toHaveBeenNthCalledWith(2, "user_1", convergedRow);
   });
 });

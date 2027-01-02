@@ -217,7 +217,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     // A sleeping computer cannot take a guest write, and this poll never wakes
     // one: the seeds, the contract and the link kit wait until it is awake, and
     // a poll of a sleeping agent just reports it (sleep_state is in the row).
-    const awake = isAgentAwake(current);
+    let awake = isAgentAwake(current);
     if (hasAgentPostReadySeedNeeds(current)) {
       let context: HivraAgentExecutionContext;
       try {
@@ -246,6 +246,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
           .maybeSingle();
         if (seeded) {
           current = seeded;
+          awake = isAgentAwake(current);
         } else {
           log.warn("hivra agent row could not be read back after seeding", {
             source: "hivra/agents/[id]",
@@ -266,7 +267,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     // It waits for the confirmed bootstrap, which rewrites the same
     // system-prompt.md: a bootstrap retry on the next poll could otherwise
     // overwrite a contract block this poll just delivered.
-    if (awake && current.status === "running" && current.ip && current.bootstrapped_at
+    if (awake && current.status === "running"
+      && (current.desired_state === undefined || current.desired_state === "running")
+      && current.operation_id == null
+      && current.ip && current.bootstrapped_at
       && contractPlan.status === "deliverable" && contractPlan.channel === "proxmox-seed") {
       const snapshot = current;
       // The owner-scoped host environment is resolved only when a round trip

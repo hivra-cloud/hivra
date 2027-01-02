@@ -1,7 +1,7 @@
 import "server-only";
 import { trimTrailingSlashes } from "@/lib/string-utils";
 
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ssrfSafeFetch } from "@/lib/ssrf-safe-fetch";
 import { checkOutboundUrlSafety } from "@/lib/url-safety";
@@ -64,9 +64,11 @@ export type GuestLlmInspection = { ok: true; receipt: GuestLlmReceipt }
 /** Opaque single-use capability minted exclusively by `inspectGuestLlmApplication`. */
 export type GuestLlmPreflightProof = Extract<GuestLlmInspection, { ok: true }>;
 
+const PREFLIGHT_PROOF_NONCE = randomBytes(32).toString("hex");
+
 type GuestLlmPreflightProofRecord = {
   hostname: string;
-  apiTokenHash: Buffer;
+  targetBindingMac: Buffer;
   runtime: GuestLlmTarget["runtime"];
   verifiedAtMs: number;
   verifiedAtWallMs: number;
@@ -75,8 +77,15 @@ type GuestLlmPreflightProofRecord = {
 
 const preflightProofRegistry = new WeakMap<object, GuestLlmPreflightProofRecord>();
 
-function sha256Buffer(value: string): Buffer {
-  return createHash("sha256").update(value, "utf8").digest();
+function preflightTargetBindingMac(target: GuestLlmTarget): Buffer {
+  return Buffer.from(
+    mac(
+      target.apiToken,
+      "preflight-proof",
+      `${target.runtime}\0${target.hostname}\0${PREFLIGHT_PROOF_NONCE}`,
+    ),
+    "hex",
+  );
 }
 export type GuestLlmDelivery = { status: "applied"; receipt: GuestLlmReceipt; writeAttempted: boolean }
   | { status: "not_sent"; reason: UnsentReason }
@@ -249,7 +258,7 @@ export async function inspectGuestLlmApplication(raw: GuestLlmTarget, fetcher = 
     const result: Extract<GuestLlmInspection, { ok: true }> = { ok: true, receipt: await client.inspect() };
     preflightProofRegistry.set(result, {
       hostname: parsed.data.hostname,
-      apiTokenHash: sha256Buffer(parsed.data.apiToken),
+      targetBindingMac: preflightTargetBindingMac(parsed.data),
       runtime: parsed.data.runtime,
       verifiedAtMs,
       verifiedAtWallMs,
@@ -271,8 +280,9 @@ function consumePreflightProof(target: GuestLlmTarget, proof?: GuestLlmPreflight
   if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > MAX_PREFLIGHT_REUSE_MS) return false;
   const wallAgeMs = Date.now() - record.verifiedAtWallMs;
   if (!Number.isFinite(wallAgeMs) || wallAgeMs < 0 || wallAgeMs > MAX_PREFLIGHT_REUSE_MS) return false;
-  const targetHash = sha256Buffer(target.apiToken);
-  return record.apiTokenHash.length === targetHash.length && timingSafeEqual(record.apiTokenHash, targetHash);
+  const targetBindingMac = preflightTargetBindingMac(target);
+  return record.targetBindingMac.length === targetBindingMac.length
+    && timingSafeEqual(record.targetBindingMac, targetBindingMac);
 }
 
 /** Deliver at most one POST. Admission must already durably bind this exact

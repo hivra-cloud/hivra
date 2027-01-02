@@ -824,4 +824,64 @@ describe("POST /api/hivra/internal/provision-callback", () => {
       delete supabaseAdmin.rpc;
     }
   });
+
+  it("keys terminal convergence slots by stage and protects in-flight entries from cap eviction or stale releases", async () => {
+    const {
+      releaseTerminalConvergenceSlot,
+      tryAcquireTerminalConvergenceSlot,
+    } = await import("@/lib/hivra/provision-poll-throttle");
+    const token = issueProvisionCallbackToken({ agentId: "agent-1", operationId: "op-1" })!;
+    const row = {
+      id: "agent-1",
+      user_id: "user-1",
+      status: "provisioning",
+      desired_state: "running",
+      operation_id: "op-1",
+      operation_kind: "provision",
+      operation_payload: {},
+    };
+
+    // 1. A recent "ready" convergence attempt does not block a subsequent "failed" callback for the same (agentId, operationId).
+    mockMaybeSingle.mockResolvedValue({ data: row, error: null });
+    mockUpdateSelectMaybeSingle.mockResolvedValue({ data: row, error: null });
+    mockAdvanceProxmoxProvisionPoll
+      .mockResolvedValueOnce({ agent: row, stop: false })
+      .mockResolvedValueOnce({ agent: { ...row, status: "error" }, stop: false });
+
+    const readyRes = await POST(new NextRequest("https://example.test/api/hivra/internal/provision-callback", {
+      method: "POST",
+      headers: { "x-hivra-callback-token": `${token}` },
+      body: JSON.stringify({ agentId: "agent-1", operationId: "op-1", stage: "ready" }),
+    }));
+    expect(readyRes.status).toBe(200);
+    expect((await readyRes.json()).data.converged).toBe(false);
+
+    const failedRes = await POST(new NextRequest("https://example.test/api/hivra/internal/provision-callback", {
+      method: "POST",
+      headers: { "x-hivra-callback-token": `${token}` },
+      body: JSON.stringify({ agentId: "agent-1", operationId: "op-1", stage: "failed" }),
+    }));
+    expect(failedRes.status).toBe(200);
+    expect((await failedRes.json()).data.converged).toBe(true);
+    expect(mockAdvanceProxmoxProvisionPoll).toHaveBeenCalledTimes(2);
+
+    // 2. Cap eviction prefers completed entries and never evicts active in-flight slots; wrong ownerToken cannot release an active slot.
+    resetProvisionCallbackConvergenceGuardForTests();
+    const activeToken = tryAcquireTerminalConvergenceSlot("active:op:ready", 1_000);
+    expect(activeToken).not.toBeNull();
+    releaseTerminalConvergenceSlot("active:op:ready", Symbol("wrong-owner"), 1_001);
+    expect(tryAcquireTerminalConvergenceSlot("active:op:ready", 10_000)).toBeNull();
+
+    for (let i = 0; i < 499; i += 1) {
+      const t = tryAcquireTerminalConvergenceSlot(`done-${i}:op:ready`, 1_000);
+      expect(t).not.toBeNull();
+      releaseTerminalConvergenceSlot(`done-${i}:op:ready`, t!, 1_001);
+    }
+    // 501st entry evicts a completed entry, NOT "active:op:ready".
+    const overflowToken = tryAcquireTerminalConvergenceSlot("overflow:op:ready", 1_002);
+    expect(overflowToken).not.toBeNull();
+    expect(tryAcquireTerminalConvergenceSlot("active:op:ready", 10_000)).toBeNull();
+    releaseTerminalConvergenceSlot("active:op:ready", activeToken!, 10_001);
+    releaseTerminalConvergenceSlot("overflow:op:ready", overflowToken!, 10_001);
+  });
 });
