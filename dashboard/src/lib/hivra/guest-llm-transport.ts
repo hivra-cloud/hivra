@@ -1,7 +1,7 @@
 import "server-only";
 import { trimTrailingSlashes } from "@/lib/string-utils";
 
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ssrfSafeFetch } from "@/lib/ssrf-safe-fetch";
 import { checkOutboundUrlSafety } from "@/lib/url-safety";
@@ -12,6 +12,7 @@ export const GUEST_LLM_APPLICATION_PROTOCOL = "hivra-llm-apply-v1" as const;
 const MAX_RESPONSE_BYTES = 8192;
 const DEADLINE_MS = 12000;
 const MIN_APPLY_BUDGET_MS = 3000;
+const MAX_PREFLIGHT_REUSE_MS = 5000;
 const INSPECT_TRANSIENT_BACKOFF_MS = [300, 600] as const;
 const TRANSIENT_INSPECT_STATUSES = new Set([502, 503, 504]);
 const Digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -60,6 +61,32 @@ export type GuestLlmReceipt = z.infer<typeof Receipt>;
 type UnsentReason = "invalid_request" | "unsupported_guest" | "unavailable" | "state_conflict" | "operation_conflict";
 export type GuestLlmInspection = { ok: true; receipt: GuestLlmReceipt }
   | { ok: false; reason: "invalid_request" | "unsupported_guest" | "unavailable" };
+/** Opaque single-use capability minted exclusively by `inspectGuestLlmApplication`. */
+export type GuestLlmPreflightProof = Extract<GuestLlmInspection, { ok: true }>;
+
+const PREFLIGHT_PROOF_NONCE = randomBytes(32).toString("hex");
+
+type GuestLlmPreflightProofRecord = {
+  hostname: string;
+  targetBindingMac: Buffer;
+  runtime: GuestLlmTarget["runtime"];
+  verifiedAtMs: number;
+  verifiedAtWallMs: number;
+  consumed: boolean;
+};
+
+const preflightProofRegistry = new WeakMap<object, GuestLlmPreflightProofRecord>();
+
+function preflightTargetBindingMac(target: GuestLlmTarget): Buffer {
+  return Buffer.from(
+    mac(
+      target.apiToken,
+      "preflight-proof",
+      `${target.runtime}\0${target.hostname}\0${PREFLIGHT_PROOF_NONCE}`,
+    ),
+    "hex",
+  );
+}
 export type GuestLlmDelivery = { status: "applied"; receipt: GuestLlmReceipt; writeAttempted: boolean }
   | { status: "not_sent"; reason: UnsentReason }
   | { status: "unconfirmed"; reason: "delivery_unconfirmed" };
@@ -203,6 +230,9 @@ function transport(target: GuestLlmTarget, fetcher: typeof ssrfSafeFetch, parent
       if (authGate.status !== 401) throw new Error("Missing guest authentication");
       return receipt(await requestGetWithTransientRetry("/api/llm/application", true));
     },
+    async inspectReceiptOnly() {
+      return receipt(await requestGetWithTransientRetry("/api/llm/application", true));
+    },
     async apply(input: z.infer<typeof Application>) {
       return receipt(await request("/api/llm/application", true, JSON.stringify({ protocol: GUEST_LLM_APPLICATION_PROTOCOL,
         operationId: input.operationId, expectedStateDigest: input.expectedStateDigest, payload: input.payload })));
@@ -220,12 +250,39 @@ export async function inspectGuestLlmApplication(raw: GuestLlmTarget, fetcher = 
   signal?: AbortSignal): Promise<GuestLlmInspection> {
   const parsed = Target.safeParse(raw);
   if (!parsed.success) return { ok: false, reason: "invalid_request" };
+  const verifiedAtMs = performance.now();
+  const verifiedAtWallMs = Date.now();
   let client: ReturnType<typeof transport> | undefined;
   try {
     client = transport(parsed.data, fetcher, signal);
-    return { ok: true, receipt: await client.inspect() };
+    const result: Extract<GuestLlmInspection, { ok: true }> = { ok: true, receipt: await client.inspect() };
+    preflightProofRegistry.set(result, {
+      hostname: parsed.data.hostname,
+      targetBindingMac: preflightTargetBindingMac(parsed.data),
+      runtime: parsed.data.runtime,
+      verifiedAtMs,
+      verifiedAtWallMs,
+      consumed: false,
+    });
+    return result;
   } catch (error) { return { ok: false, reason: error instanceof UnsupportedGuest ? "unsupported_guest" : "unavailable" }; }
   finally { client?.close(); }
+}
+
+function consumePreflightProof(target: GuestLlmTarget, proof?: GuestLlmPreflightProof): boolean {
+  if (!proof || typeof proof !== "object") return false;
+  const record = preflightProofRegistry.get(proof);
+  if (!record || record.consumed) return false;
+  record.consumed = true;
+  preflightProofRegistry.delete(proof);
+  if (record.hostname !== target.hostname || record.runtime !== target.runtime) return false;
+  const ageMs = performance.now() - record.verifiedAtMs;
+  if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > MAX_PREFLIGHT_REUSE_MS) return false;
+  const wallAgeMs = Date.now() - record.verifiedAtWallMs;
+  if (!Number.isFinite(wallAgeMs) || wallAgeMs < 0 || wallAgeMs > MAX_PREFLIGHT_REUSE_MS) return false;
+  const targetBindingMac = preflightTargetBindingMac(target);
+  return record.targetBindingMac.length === targetBindingMac.length
+    && timingSafeEqual(record.targetBindingMac, targetBindingMac);
 }
 
 /** Deliver at most one POST. Admission must already durably bind this exact
@@ -234,14 +291,17 @@ export async function inspectGuestLlmApplication(raw: GuestLlmTarget, fetcher = 
  * Explicit reconciliation reuses the same operation; it never mints a key.
  * This transport has no DB authority and does not activate/revoke managed keys. */
 export async function applyGuestLlmApplication(raw: GuestLlmApplication, fetcher = ssrfSafeFetch,
-  signal?: AbortSignal): Promise<GuestLlmDelivery> {
+  signal?: AbortSignal, options?: { preflightProof?: GuestLlmPreflightProof }): Promise<GuestLlmDelivery> {
   const parsed = Application.safeParse(raw);
   if (!parsed.success) return { status: "not_sent", reason: "invalid_request" };
   const input = parsed.data, expected = expectedGuestLlmReceipt(input);
+  const useVerifiedPreflight = consumePreflightProof(input.target, options?.preflightProof);
   let client: ReturnType<typeof transport> | undefined, writeAttempted = false;
   try {
     client = transport(input.target, fetcher, signal);
-    const observed = await client.inspect();
+    const observed = useVerifiedPreflight
+      ? await client.inspectReceiptOnly()
+      : await client.inspect();
     if (matches(observed, expected)) return { status: "applied", receipt: observed, writeAttempted: false };
     if (observed.operationId === input.operationId) return { status: "not_sent", reason: "operation_conflict" };
     if (observed.stateDigest !== input.expectedStateDigest) return { status: "not_sent", reason: "state_conflict" };

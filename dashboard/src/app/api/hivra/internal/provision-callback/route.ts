@@ -11,7 +11,19 @@ import {
   verifyProvisionCallbackToken,
 } from "@/lib/hivra/provision-callback";
 import { advanceProxmoxProvisionPoll } from "@/lib/hivra/proxmox-provision-poll";
-import { resolveHivraAgentExecutionContext } from "@/lib/hivra/agent-execution-context";
+import {
+  releaseTerminalConvergenceSlot,
+  tryAcquireTerminalConvergenceSlot,
+} from "@/lib/hivra/provision-poll-throttle";
+import {
+  resolveHivraAgentExecutionContext,
+  type HivraAgentExecutionContext,
+} from "@/lib/hivra/agent-execution-context";
+import {
+  hasAgentPostReadySeedNeeds,
+  runAgentPostReadySeedsOnce,
+} from "@/lib/hivra/agent-bootstrap-upkeep";
+import { runAfterResponse } from "@/lib/hivra/after-response";
 import { log } from "@/lib/logger";
 import {
   elapsedMsSince,
@@ -40,6 +52,7 @@ function extractCallbackToken(req: NextRequest): string | null {
 export async function POST(req: NextRequest) {
   try {
     if (!supabaseAdmin) return noStore(apiError("Database not configured", 500));
+    const admin = supabaseAdmin;
     const token = extractCallbackToken(req);
     if (!token) return noStore(apiError("Unauthorized", 401));
 
@@ -91,6 +104,21 @@ export async function POST(req: NextRequest) {
     }
     if (agent.operation_kind !== "provision") {
       return noStore(apiSuccess({ ignored: true, reason: "non_provision_operation" }));
+    }
+
+    const isTerminalCallbackStage = stage === "ready" || stage === "failed";
+    const currentPayloadStage =
+      agent.operation_payload &&
+      typeof agent.operation_payload === "object" &&
+      !Array.isArray(agent.operation_payload) &&
+      typeof (agent.operation_payload as Record<string, unknown>).stage === "string"
+        ? String((agent.operation_payload as Record<string, unknown>).stage)
+        : null;
+    if (
+      !isTerminalCallbackStage &&
+      (currentPayloadStage === "ready" || currentPayloadStage === "failed")
+    ) {
+      return noStore(apiSuccess({ ignored: true, reason: "already_terminal_stage" }));
     }
 
     const stageLabel = formatProvisionStageLabel(stage);
@@ -188,35 +216,112 @@ export async function POST(req: NextRequest) {
 
     let converged = false;
     let targetAgent = updatedAgent as Record<string, unknown>;
-    if (stage === "ready" && usedRpc) {
-      const { data: freshAgent } = await supabaseAdmin
+    let hasScopedTarget = true;
+    if (isTerminalCallbackStage && usedRpc) {
+      const { data: freshAgent, error: freshError } = await supabaseAdmin
         .from("hivra_agents")
         .select("*")
         .eq("id", agentId)
+        .eq("operation_id", operationId)
+        .eq("operation_kind", "provision")
         .maybeSingle();
-      if (freshAgent && typeof freshAgent === "object") {
+      if (freshError || !freshAgent || typeof freshAgent !== "object") {
+        hasScopedTarget = false;
+      } else {
         targetAgent = freshAgent as Record<string, unknown>;
       }
     }
+    const ownerId = typeof targetAgent.user_id === "string" ? targetAgent.user_id.trim() : "";
     if (
-      stage === "ready" &&
+      isTerminalCallbackStage &&
+      hasScopedTarget &&
+      ownerId &&
+      String(targetAgent.operation_id ?? "") === operationId &&
+      targetAgent.operation_kind === "provision" &&
       (targetAgent.status === "provisioning" || targetAgent.status === "starting")
     ) {
-      try {
-        const ownerId = String(targetAgent.user_id);
-        const poll = await advanceProxmoxProvisionPoll(
-          ownerId,
-          targetAgent,
-          () => resolveHivraAgentExecutionContext(ownerId, targetAgent),
-        );
-        converged = "agent" in poll && poll.agent.status === "running";
-      } catch (err) {
-        log.warn("provision callback convergence failed", {
-          source: "hivra/internal/provision-callback",
-          agentId,
-          operationId,
-          errorMessage: err instanceof Error ? err.message : String(err),
-        });
+      const convergenceKey = `${agentId}:${operationId}:${stage}`;
+      const convergenceSlotToken = tryAcquireTerminalConvergenceSlot(convergenceKey);
+      if (convergenceSlotToken) {
+        try {
+          let memoizedContext: HivraAgentExecutionContext | null = null;
+          const getExecutionContext = async (): Promise<HivraAgentExecutionContext> => {
+            if (!memoizedContext) {
+              memoizedContext = await resolveHivraAgentExecutionContext(ownerId, targetAgent);
+            }
+            return memoizedContext;
+          };
+          const poll = await advanceProxmoxProvisionPoll(
+            ownerId,
+            targetAgent,
+            getExecutionContext,
+          );
+          converged =
+            "agent" in poll &&
+            (poll.agent.status === "running" || poll.agent.status === "error");
+          if (
+            stage === "ready" &&
+            "agent" in poll &&
+            !poll.stop &&
+            poll.agent.status === "running" &&
+            poll.agent.desired_state === "running" &&
+            poll.agent.operation_id == null
+          ) {
+            const runningAgent = poll.agent;
+            if (hasAgentPostReadySeedNeeds(runningAgent)) {
+              try {
+                runAfterResponse(
+                  async () => {
+                    const { data: latestAgent, error: latestError } = await admin
+                      .from("hivra_agents")
+                      .select("*")
+                      .eq("id", agentId)
+                      .eq("user_id", ownerId)
+                      .maybeSingle();
+                    if (
+                      latestError ||
+                      !latestAgent ||
+                      latestAgent.status !== "running" ||
+                      latestAgent.desired_state !== "running" ||
+                      latestAgent.operation_id != null ||
+                      !hasAgentPostReadySeedNeeds(latestAgent as Record<string, unknown>)
+                    ) {
+                      return;
+                    }
+                    const freshContext = await resolveHivraAgentExecutionContext(
+                      ownerId,
+                      latestAgent as Record<string, unknown>,
+                    );
+                    await runAgentPostReadySeedsOnce(
+                      latestAgent as Record<string, unknown>,
+                      ownerId,
+                      freshContext,
+                    );
+                  },
+                  {
+                    source: "hivra/internal/provision-callback",
+                    failureType: "provision_callback_post_ready_seed_failed",
+                    userId: ownerId,
+                    agentId,
+                    operationId,
+                  },
+                );
+              } catch {
+                // Outside a Next.js request scope (e.g. direct unit tests), skip
+                // background scheduling cleanly; the next agent poll still seeds.
+              }
+            }
+          }
+        } catch (err) {
+          log.warn("provision callback convergence failed", {
+            source: "hivra/internal/provision-callback",
+            agentId,
+            operationId,
+            errorMessage: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          releaseTerminalConvergenceSlot(convergenceKey, convergenceSlotToken);
+        }
       }
     }
 

@@ -256,3 +256,136 @@ it("stops retrying transient GET 503 after the bounded retry cap, cancels mid-ba
   expect(slow.fetcher.mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(0);
   expect(jest.getTimerCount()).toBe(0);
 });
+
+it("mints a single-use opaque preflightProof from inspectGuestLlmApplication and falls back to full inspect on replay", async () => {
+  const { input, fetcher, store } = fixture(payload);
+  const inspected = await inspectGuestLlmApplication(input.target, fetcher);
+  expect(inspected.ok).toBe(true);
+  if (!inspected.ok) throw new Error("expected ok inspection");
+  expect(JSON.stringify(inspected)).not.toContain(input.target.apiToken);
+  fetcher.mockClear();
+
+  const expected = expectedGuestLlmReceipt(input);
+  await expect(applyGuestLlmApplication(input, fetcher, undefined, { preflightProof: inspected }))
+    .resolves.toEqual({ status: "applied", receipt: expected, writeAttempted: true });
+  expect(store.inspect()).toEqual(expected);
+  // Only authenticated GET /api/llm/application + POST /api/llm/application (2 calls instead of 4).
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls.map(([url, init]) => `${init?.method} ${new URL(url).pathname}`)).toEqual([
+    "GET /api/llm/application",
+    "POST /api/llm/application",
+  ]);
+  expect((fetcher.mock.calls[0][1]!.headers as Record<string, string>).Authorization).toBe(`Bearer ${input.target.apiToken}`);
+
+  // Single-use guarantee: replaying the exact same proof object falls back to full 3-step inspect.
+  fetcher.mockClear();
+  const nextInput: GuestLlmApplication = {
+    target: { ...input.target },
+    operationId: randomUUID(),
+    expectedStateDigest: store.inspect().stateDigest,
+    payload: null,
+  };
+  await expect(applyGuestLlmApplication(nextInput, fetcher, undefined, { preflightProof: inspected }))
+    .resolves.toEqual({ status: "applied", receipt: expectedGuestLlmReceipt(nextInput), writeAttempted: true });
+  expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+it.each([
+  "expired_monotonic",
+  "future_monotonic",
+  "expired_wall",
+  "future_wall",
+  "hostname_mismatch",
+  "token_mismatch",
+  "forged_plain_object",
+  "malformed_token_object",
+] as const)("falls back to full 3-step inspect when preflightProof is invalid (%s)", async mode => {
+  const { input, fetcher, store } = fixture(payload);
+  let proof: unknown;
+  const basePerf = 100_000;
+  const baseWall = 1_800_000_000_000;
+  const perfSpy = jest.spyOn(performance, "now").mockReturnValue(basePerf);
+  const wallSpy = jest.spyOn(Date, "now").mockReturnValue(baseWall);
+  try {
+    if (mode === "forged_plain_object") {
+      proof = { ok: true, receipt: store.inspect() };
+    } else if (mode === "malformed_token_object") {
+      proof = { hostname: input.target.hostname, apiToken: "not-a-64-hex-token", runtime: "codex", verifiedAtMs: basePerf, verifiedAtWallMs: baseWall };
+    } else if (mode === "hostname_mismatch") {
+      const other = fixture(payload);
+      other.input.target.hostname = "other.hermesos.cloud";
+      const inspected = await inspectGuestLlmApplication(other.input.target, other.fetcher);
+      if (!inspected.ok) throw new Error("expected ok");
+      proof = inspected;
+    } else if (mode === "token_mismatch") {
+      const other = fixture(payload);
+      other.input.target.apiToken = "b".repeat(64);
+      const inspected = await inspectGuestLlmApplication(other.input.target, other.fetcher);
+      if (!inspected.ok) throw new Error("expected ok");
+      proof = inspected;
+    } else {
+      const inspected = await inspectGuestLlmApplication(input.target, fetcher);
+      if (!inspected.ok) throw new Error("expected ok");
+      proof = inspected;
+      if (mode === "expired_monotonic") perfSpy.mockReturnValue(basePerf + 6000);
+      if (mode === "future_monotonic") perfSpy.mockReturnValue(basePerf - 1000);
+      if (mode === "expired_wall") wallSpy.mockReturnValue(baseWall + 6000);
+      if (mode === "future_wall") wallSpy.mockReturnValue(baseWall - 1000);
+    }
+
+    fetcher.mockClear();
+    const expected = expectedGuestLlmReceipt(input);
+    await expect(applyGuestLlmApplication(input, fetcher, undefined, { preflightProof: proof as never }))
+      .resolves.toEqual({ status: "applied", receipt: expected, writeAttempted: true });
+    expect(store.inspect()).toEqual(expected);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  } finally {
+    perfSpy.mockRestore();
+    wallSpy.mockRestore();
+  }
+});
+
+it("enforces state_conflict, operation_conflict, and lost-ACK reconciliation on the preflightProof fast path", async () => {
+  // 1. state_conflict: guest state mutated after inspect -> returns not_sent without POSTing.
+  const f1 = fixture(payload);
+  const p1 = await inspectGuestLlmApplication(f1.input.target, f1.fetcher);
+  if (!p1.ok) throw new Error("expected ok");
+  f1.store.applyLegacy({ ...payload, apiKey: "concurrent-change-key" });
+  f1.fetcher.mockClear();
+  await expect(applyGuestLlmApplication(f1.input, f1.fetcher, undefined, { preflightProof: p1 }))
+    .resolves.toEqual({ status: "not_sent", reason: "state_conflict" });
+  expect(f1.fetcher).toHaveBeenCalledTimes(1);
+
+  // 2. operation_conflict: same operationId with different payload -> returns not_sent without POSTing.
+  const f2 = fixture(payload);
+  await expect(applyGuestLlmApplication(f2.input, f2.fetcher)).resolves.toMatchObject({ status: "applied" });
+  const p2 = await inspectGuestLlmApplication(f2.input.target, f2.fetcher);
+  if (!p2.ok) throw new Error("expected ok");
+  f2.fetcher.mockClear();
+  await expect(
+    applyGuestLlmApplication({ ...f2.input, payload: null }, f2.fetcher, undefined, { preflightProof: p2 }),
+  ).resolves.toEqual({ status: "not_sent", reason: "operation_conflict" });
+  expect(f2.fetcher).toHaveBeenCalledTimes(1);
+
+  // 3. Lost POST ACK on preflightProof path returns delivery_unconfirmed and reconciles without re-POSTing.
+  const f3 = fixture(payload);
+  const p3 = await inspectGuestLlmApplication(f3.input.target, f3.fetcher);
+  if (!p3.ok) throw new Error("expected ok");
+  const original = f3.fetcher.getMockImplementation()!;
+  let dropOnce = true;
+  f3.fetcher.mockImplementation(async (url, options) => {
+    const response = await original(url, options);
+    if (options?.method === "POST" && dropOnce) {
+      dropOnce = false;
+      throw new Error("simulated lost ack");
+    }
+    return response;
+  });
+  f3.fetcher.mockClear();
+  await expect(applyGuestLlmApplication(f3.input, f3.fetcher, undefined, { preflightProof: p3 }))
+    .resolves.toEqual({ status: "unconfirmed", reason: "delivery_unconfirmed" });
+  expect(f3.fetcher).toHaveBeenCalledTimes(2);
+  await expect(applyGuestLlmApplication(f3.input, f3.fetcher))
+    .resolves.toEqual({ status: "applied", receipt: f3.store.inspect(), writeAttempted: false });
+  expect(f3.fetcher.mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(1);
+});

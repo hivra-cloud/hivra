@@ -8,7 +8,11 @@ import { z } from "zod";
 import { apiError, apiSuccess } from "@/lib/api-response";
 import { enforceAuthenticatedRouteRateLimit } from "@/lib/authenticated-rate-limit";
 import { runAgentBootstrapUpkeep } from "@/lib/hivra/agent-bootstrap-upkeep";
-import { resolveHivraAgentExecutionContext, type HivraAgentExecutionContext } from "@/lib/hivra/agent-execution-context";
+import {
+  describeHivraAgentExecutionContextError,
+  resolveHivraAgentExecutionContext,
+  type HivraAgentExecutionContext,
+} from "@/lib/hivra/agent-execution-context";
 import { sanitizeHivraAgentRow } from "@/lib/hivra/agent-llm";
 import { isAgentAwake } from "@/lib/hivra/agent-sleep-store";
 import { supportsCloudComputerExecRow } from "@/lib/hivra/cloud-computer-exec";
@@ -129,19 +133,35 @@ export async function GET(
         }
         return cachedCtx;
       };
+      let pollStopped = false;
       if (row.status === "provisioning") {
         try {
-          const polled = await advanceProxmoxProvisionPoll(resolved.userId, row, getExecCtx);
+          const polled = await advanceProxmoxProvisionPoll(
+            resolved.userId,
+            row,
+            getExecCtx,
+            { enableCallbackThrottle: true },
+          );
           if ("agent" in polled) {
             row = polled.agent as Record<string, unknown>;
+            pollStopped = polled.stop === true;
+            cachedCtx = null;
           } else {
             observationError = polled.error.message;
           }
         } catch (pollErr) {
-          observationError = pollErr instanceof Error ? pollErr.message : "Could not check provisioning progress.";
+          const safeError = describeHivraAgentExecutionContextError(pollErr);
+          observationError = safeError?.message ?? (pollErr instanceof Error ? pollErr.message : "Could not check provisioning progress.");
         }
       }
-      if (isAgentAwake(row) && row.status === "running" && row.ip) {
+      if (
+        !pollStopped &&
+        isAgentAwake(row) &&
+        row.status === "running" &&
+        (row.desired_state === undefined || row.desired_state === "running") &&
+        row.operation_id == null &&
+        row.ip
+      ) {
         try {
           const seeded = await runAgentBootstrapUpkeep(row, resolved.userId, getExecCtx);
           if (seeded) {
@@ -149,7 +169,8 @@ export async function GET(
             if (refreshed?.data) row = refreshed.data as Record<string, unknown>;
           }
         } catch (seedErr) {
-          observationError = observationError || (seedErr instanceof Error ? seedErr.message : "Could not complete computer bootstrap.");
+          const safeError = describeHivraAgentExecutionContextError(seedErr);
+          observationError = observationError || (safeError?.message ?? (seedErr instanceof Error ? seedErr.message : "Could not complete computer bootstrap."));
         }
       }
     }
