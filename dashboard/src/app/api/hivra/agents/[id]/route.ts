@@ -203,7 +203,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       return executionContext;
     };
     if (current.status === "provisioning" && current.vmid) {
-      const polled = await advanceProxmoxProvisionPoll(userId, current, getExecutionContext);
+      const polled = await advanceProxmoxProvisionPoll(
+        userId,
+        current,
+        getExecutionContext,
+        { enableCallbackThrottle: true },
+      );
       if ("error" in polled) return apiError(polled.error.message, polled.error.status);
       if (polled.stop) return apiSuccess({ agent: publicAgent(polled.agent) });
       current = polled.agent;

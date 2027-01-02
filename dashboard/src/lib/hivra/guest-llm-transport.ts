@@ -1,7 +1,7 @@
 import "server-only";
 import { trimTrailingSlashes } from "@/lib/string-utils";
 
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ssrfSafeFetch } from "@/lib/ssrf-safe-fetch";
 import { checkOutboundUrlSafety } from "@/lib/url-safety";
@@ -58,16 +58,26 @@ const ResponseReceipt = z.object({ ok: z.literal(true), ...ReceiptBase.shape }).
 export type GuestLlmTarget = z.infer<typeof Target>;
 export type GuestLlmApplication = z.input<typeof Application>;
 export type GuestLlmReceipt = z.infer<typeof Receipt>;
-export type GuestLlmPreflightProof = {
-  hostname: string;
-  apiToken: string;
-  runtime: GuestLlmTarget["runtime"];
-  verifiedAtMs: number;
-  verifiedAtWallMs: number;
-};
 type UnsentReason = "invalid_request" | "unsupported_guest" | "unavailable" | "state_conflict" | "operation_conflict";
 export type GuestLlmInspection = { ok: true; receipt: GuestLlmReceipt }
   | { ok: false; reason: "invalid_request" | "unsupported_guest" | "unavailable" };
+/** Opaque single-use capability minted exclusively by `inspectGuestLlmApplication`. */
+export type GuestLlmPreflightProof = Extract<GuestLlmInspection, { ok: true }>;
+
+type GuestLlmPreflightProofRecord = {
+  hostname: string;
+  apiTokenHash: Buffer;
+  runtime: GuestLlmTarget["runtime"];
+  verifiedAtMs: number;
+  verifiedAtWallMs: number;
+  consumed: boolean;
+};
+
+const preflightProofRegistry = new WeakMap<object, GuestLlmPreflightProofRecord>();
+
+function sha256Buffer(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
 export type GuestLlmDelivery = { status: "applied"; receipt: GuestLlmReceipt; writeAttempted: boolean }
   | { status: "not_sent"; reason: UnsentReason }
   | { status: "unconfirmed"; reason: "delivery_unconfirmed" };
@@ -231,24 +241,38 @@ export async function inspectGuestLlmApplication(raw: GuestLlmTarget, fetcher = 
   signal?: AbortSignal): Promise<GuestLlmInspection> {
   const parsed = Target.safeParse(raw);
   if (!parsed.success) return { ok: false, reason: "invalid_request" };
+  const verifiedAtMs = performance.now();
+  const verifiedAtWallMs = Date.now();
   let client: ReturnType<typeof transport> | undefined;
   try {
     client = transport(parsed.data, fetcher, signal);
-    return { ok: true, receipt: await client.inspect() };
+    const result: Extract<GuestLlmInspection, { ok: true }> = { ok: true, receipt: await client.inspect() };
+    preflightProofRegistry.set(result, {
+      hostname: parsed.data.hostname,
+      apiTokenHash: sha256Buffer(parsed.data.apiToken),
+      runtime: parsed.data.runtime,
+      verifiedAtMs,
+      verifiedAtWallMs,
+      consumed: false,
+    });
+    return result;
   } catch (error) { return { ok: false, reason: error instanceof UnsupportedGuest ? "unsupported_guest" : "unavailable" }; }
   finally { client?.close(); }
 }
 
-function preflightProofMatches(target: GuestLlmTarget, proof?: GuestLlmPreflightProof): boolean {
-  if (!proof) return false;
-  if (proof.hostname !== target.hostname || proof.runtime !== target.runtime) return false;
-  if (typeof proof.verifiedAtMs !== "number" || typeof proof.verifiedAtWallMs !== "number") return false;
-  if (!Digest.safeParse(proof.apiToken).success) return false;
-  const ageMs = performance.now() - proof.verifiedAtMs;
+function consumePreflightProof(target: GuestLlmTarget, proof?: GuestLlmPreflightProof): boolean {
+  if (!proof || typeof proof !== "object") return false;
+  const record = preflightProofRegistry.get(proof);
+  if (!record || record.consumed) return false;
+  record.consumed = true;
+  preflightProofRegistry.delete(proof);
+  if (record.hostname !== target.hostname || record.runtime !== target.runtime) return false;
+  const ageMs = performance.now() - record.verifiedAtMs;
   if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > MAX_PREFLIGHT_REUSE_MS) return false;
-  const wallAgeMs = Date.now() - proof.verifiedAtWallMs;
+  const wallAgeMs = Date.now() - record.verifiedAtWallMs;
   if (!Number.isFinite(wallAgeMs) || wallAgeMs < 0 || wallAgeMs > MAX_PREFLIGHT_REUSE_MS) return false;
-  return timingSafeEqual(Buffer.from(proof.apiToken, "hex"), Buffer.from(target.apiToken, "hex"));
+  const targetHash = sha256Buffer(target.apiToken);
+  return record.apiTokenHash.length === targetHash.length && timingSafeEqual(record.apiTokenHash, targetHash);
 }
 
 /** Deliver at most one POST. Admission must already durably bind this exact
@@ -261,7 +285,7 @@ export async function applyGuestLlmApplication(raw: GuestLlmApplication, fetcher
   const parsed = Application.safeParse(raw);
   if (!parsed.success) return { status: "not_sent", reason: "invalid_request" };
   const input = parsed.data, expected = expectedGuestLlmReceipt(input);
-  const useVerifiedPreflight = preflightProofMatches(input.target, options?.preflightProof);
+  const useVerifiedPreflight = consumePreflightProof(input.target, options?.preflightProof);
   let client: ReturnType<typeof transport> | undefined, writeAttempted = false;
   try {
     client = transport(input.target, fetcher, signal);

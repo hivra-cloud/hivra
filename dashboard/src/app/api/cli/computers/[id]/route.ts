@@ -131,7 +131,12 @@ export async function GET(
       };
       if (row.status === "provisioning") {
         try {
-          const polled = await advanceProxmoxProvisionPoll(resolved.userId, row, getExecCtx);
+          const polled = await advanceProxmoxProvisionPoll(
+            resolved.userId,
+            row,
+            getExecCtx,
+            { enableCallbackThrottle: true },
+          );
           if ("agent" in polled) {
             row = polled.agent as Record<string, unknown>;
           } else {

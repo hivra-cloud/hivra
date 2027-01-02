@@ -149,6 +149,21 @@ export async function maybeSeedBootstrap(
 
   if (sharedMemoryLinkEnabled && brainRuntime && sharedMemoryOrgId && sharedMemoryIdentityId) {
     try {
+      const { data: liveRow, error: liveRowErr } = await supabaseAdmin
+        .from("hivra_agents")
+        .select("status, desired_state, operation_id")
+        .eq("id", agent.id as string)
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (
+        liveRowErr ||
+        !liveRow ||
+        liveRow.status !== "running" ||
+        liveRow.desired_state !== "running" ||
+        liveRow.operation_id != null
+      ) {
+        return false;
+      }
       const principalId = await beginJoin(supabaseAdmin, {
         orgId: sharedMemoryOrgId,
         agentIdentityId: sharedMemoryIdentityId,
@@ -218,7 +233,10 @@ export async function maybeSeedBootstrap(
   const { error: bootStampErr } = await supabaseAdmin
     .from("hivra_agents")
     .update({ bootstrapped_at: new Date().toISOString() })
-    .eq("id", agent.id as string);
+    .eq("id", agent.id as string)
+    .eq("user_id", userId)
+    .eq("status", "running")
+    .eq("desired_state", "running");
   if (bootStampErr) {
     log.warn("failed to persist bootstrapped_at timestamp", { source: "hivra/agent-bootstrap-upkeep", userId, agentId: String(agent.id), code: bootStampErr.code });
     return false;
@@ -248,7 +266,10 @@ export async function maybeSeedBankrSkills(
   const { error: bankrStampErr } = await supabaseAdmin
     .from("hivra_agents")
     .update({ bankr_skills_seeded_at: new Date().toISOString() })
-    .eq("id", agent.id as string);
+    .eq("id", agent.id as string)
+    .eq("user_id", userId)
+    .eq("status", "running")
+    .eq("desired_state", "running");
   if (bankrStampErr) {
     log.warn("failed to persist bankr_skills_seeded_at timestamp", { source: "hivra/agent-bootstrap-upkeep", userId, agentId: String(agent.id), code: bankrStampErr.code });
     return false;
@@ -287,7 +308,10 @@ export async function maybeSeedTemplateSkills(
   const { error: tmplStampErr } = await supabaseAdmin
     .from("hivra_agents")
     .update({ template_skills_seeded_at: new Date().toISOString() })
-    .eq("id", agent.id as string);
+    .eq("id", agent.id as string)
+    .eq("user_id", userId)
+    .eq("status", "running")
+    .eq("desired_state", "running");
   if (tmplStampErr) {
     log.warn("failed to persist template_skills_seeded_at timestamp", { source: "hivra/agent-bootstrap-upkeep", userId, agentId: String(agent.id), code: tmplStampErr.code });
     return false;
@@ -330,15 +354,36 @@ export function hasAgentPostReadySeedNeeds(agent: Record<string, unknown>): bool
   return needsBootstrap || needsBankrSkills || needsTemplateSkills;
 }
 
+function runSingleFlightSeedLane(
+  laneKey: string,
+  fn: () => Promise<boolean>,
+): Promise<boolean> {
+  const existing = inFlightPostReadySeeds.get(laneKey);
+  if (existing) return existing;
+
+  const task = fn().finally(() => {
+    if (inFlightPostReadySeeds.get(laneKey) === task) {
+      inFlightPostReadySeeds.delete(laneKey);
+    }
+  });
+
+  if (inFlightPostReadySeeds.size >= MAX_IN_FLIGHT_POST_READY_SEEDS) {
+    const oldestKey = inFlightPostReadySeeds.keys().next().value;
+    if (oldestKey !== undefined) inFlightPostReadySeeds.delete(oldestKey);
+  }
+  inFlightPostReadySeeds.set(laneKey, task);
+  return task;
+}
+
 /**
  * Single-flight post-ready bootstrap & skills seeder shared between the
  * host-pushed `ready` callback and `GET /api/hivra/agents/[id]`.
  *
  * Identity bootstrap runs in parallel with skills seeding (different files),
  * while Bankr skills strictly precede template skills (same skills directory).
- * Deduplicating concurrent runs per `(userId, agentId)` lets the `ready`
- * callback start seeding immediately without duplicating SSH work if a browser
- * poll lands mid-flight.
+ * Separate `:bootstrap` and `:skills` single-flight lanes per `(userId, agentId)`
+ * let an in-flight skills-only run stay deduplicated without dropping a
+ * concurrent onboarding re-bootstrap (`bootstrapped_at = null`).
  */
 export async function runAgentPostReadySeedsOnce(
   agent: Record<string, unknown>,
@@ -347,34 +392,30 @@ export async function runAgentPostReadySeedsOnce(
 ): Promise<boolean> {
   const { needsBootstrap, needsBankrSkills, needsTemplateSkills } = agentPostReadySeedNeeds(agent);
   if (!needsBootstrap && !needsBankrSkills && !needsTemplateSkills) return false;
-  const seedKey = `${userId}:${String(agent.id)}`;
-  const existing = inFlightPostReadySeeds.get(seedKey);
-  if (existing) return existing;
+  const agentKey = `${userId}:${String(agent.id)}`;
+  const lanePromises: Array<Promise<boolean>> = [];
 
-  const task = (async (): Promise<boolean> => {
-    const seeds = await Promise.allSettled([
-      needsBootstrap ? maybeSeedBootstrap(agent, userId, context) : false,
-      (async () => {
+  if (needsBootstrap) {
+    lanePromises.push(
+      runSingleFlightSeedLane(`${agentKey}:bootstrap`, () =>
+        maybeSeedBootstrap(agent, userId, context),
+      ),
+    );
+  }
+  if (needsBankrSkills || needsTemplateSkills) {
+    lanePromises.push(
+      runSingleFlightSeedLane(`${agentKey}:skills`, async () => {
         const bankrStamped = needsBankrSkills && await maybeSeedBankrSkills(agent, userId, context);
         const templateStamped = needsTemplateSkills && await maybeSeedTemplateSkills(agent, userId, context);
         return bankrStamped || templateStamped;
-      })(),
-    ]);
-    const seedFailure = seeds.find((seed): seed is PromiseRejectedResult => seed.status === "rejected");
-    if (seedFailure) throw seedFailure.reason;
-    return seeds.some((seed) => seed.status === "fulfilled" && seed.value);
-  })().finally(() => {
-    if (inFlightPostReadySeeds.get(seedKey) === task) {
-      inFlightPostReadySeeds.delete(seedKey);
-    }
-  });
-
-  if (inFlightPostReadySeeds.size >= MAX_IN_FLIGHT_POST_READY_SEEDS) {
-    const oldestKey = inFlightPostReadySeeds.keys().next().value;
-    if (oldestKey !== undefined) inFlightPostReadySeeds.delete(oldestKey);
+      }),
+    );
   }
-  inFlightPostReadySeeds.set(seedKey, task);
-  return task;
+
+  const seeds = await Promise.allSettled(lanePromises);
+  const seedFailure = seeds.find((seed): seed is PromiseRejectedResult => seed.status === "rejected");
+  if (seedFailure) throw seedFailure.reason;
+  return seeds.some((seed) => seed.status === "fulfilled" && seed.value);
 }
 
 export async function runAgentBootstrapUpkeep(

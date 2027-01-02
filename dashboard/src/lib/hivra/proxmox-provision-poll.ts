@@ -81,7 +81,7 @@ export async function advanceProxmoxProvisionPoll(
   userId: string,
   agent: AgentRow,
   getExecutionContext: () => Promise<HivraAgentExecutionContext>,
-  options?: { bypassCallbackThrottle?: boolean },
+  options?: { enableCallbackThrottle?: boolean },
 ): Promise<ProvisionPollResult> {
   if (!supabaseAdmin) return fail("Database not configured", 500);
   const admin = supabaseAdmin;
@@ -184,13 +184,13 @@ export async function advanceProxmoxProvisionPoll(
         current.operation_payload && typeof current.operation_payload === "object"
           ? current.operation_payload as Record<string, unknown>
           : null;
-      const throttleDecision = options?.bypassCallbackThrottle
-        ? { throttle: false as const, payloadStage: extractPayloadProvisionStage(compatibilityPayload) }
-        : evaluateCallbackBackedPollThrottle({
+      const throttleDecision = options?.enableCallbackThrottle === true
+        ? evaluateCallbackBackedPollThrottle({
             convergenceOperationKind,
             pollKey: callbackPollKey,
             payload: compatibilityPayload,
-          });
+          })
+        : { throttle: false as const, payloadStage: extractPayloadProvisionStage(compatibilityPayload) };
       if (throttleDecision.throttle) {
         return {
           agent: {

@@ -198,18 +198,10 @@ export function createModelKeyCoordinator(deps: Dependencies = {}) {
         expectedGuestLlmReceipt({ target: recipient, operationId, expectedStateDigest: "0".repeat(64),
           payload: selection ? { provider: "venice", baseUrl: baseUrl!, model: selection.model, apiKey: "configuration-check" } : null });
       } catch { throw new ModelKeyError("configuration_unavailable"); }
-      const inspectStartedAtMs = performance.now();
-      const inspectStartedAtWallMs = Date.now();
       const observed = await inspect(recipient);
       if (!observed.ok) throw new ModelKeyError(observed.reason === "unsupported_guest" ? "guest_upgrade_required" : "guest_unavailable");
       const preflightProof: GuestLlmPreflightProof | undefined = usingDefaultInspect
-        ? {
-            hostname: recipient.hostname,
-            apiToken: recipient.apiToken,
-            runtime: recipient.runtime,
-            verifiedAtMs: inspectStartedAtMs,
-            verifiedAtWallMs: inspectStartedAtWallMs,
-          }
+        ? observed
         : undefined;
       let config: Record<string, unknown> | null = null, payload: GuestLlmApplication["payload"] = null;
       let encryptedKey: string | null = null, managedKey: ManagedCandidate["record"] | null = null;
