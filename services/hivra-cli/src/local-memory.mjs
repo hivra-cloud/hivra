@@ -513,7 +513,7 @@ function withLocalMemoryLock(baseDir, fn, { timeoutMs = 2000 } = {}) {
   }
 }
 
-function loadIndex(baseDir) {
+function loadIndex(baseDir, { readOnly = false } = {}) {
   assertSafeLocalMemoryDir(baseDir, { checkPages: true });
   const idxPath = indexFilePath(baseDir);
   try {
@@ -531,6 +531,9 @@ function loadIndex(baseDir) {
     }
   } catch {
     // Rebuild below.
+  }
+  if (readOnly) {
+    return scanPagesIndexFromDisk(baseDir);
   }
   return rebuildIndexFromDisk(baseDir);
 }
@@ -702,7 +705,8 @@ export function inspectGitWorkspace(cwd) {
 
 export function getLocalMemoryStats({ localMemoryDir, homeDir = os.homedir(), env = process.env } = {}) {
   const dir = resolveLocalMemoryDir(localMemoryDir, { homeDir, env });
-  const index = loadIndex(dir);
+  const isObserveCap = String(env?.HIVRA_WAKE_TIER_CAP || "").trim().toLowerCase() === "observe";
+  const index = loadIndex(dir, { readOnly: isObserveCap });
   const all = Object.values(index.pages || {});
   const verifiedCount = all.filter((p) => p.trust === "verified").length;
   const checkpointCount = all.filter((p) => p.source === "checkpoint" || p.slug.startsWith("checkpoint/")).length;
@@ -917,7 +921,8 @@ export function listLocalMemoryPages({
   env = process.env,
 } = {}) {
   const dir = resolveLocalMemoryDir(localMemoryDir, { homeDir, env });
-  const index = loadIndex(dir);
+  const isObserveCap = String(env?.HIVRA_WAKE_TIER_CAP || "").trim().toLowerCase() === "observe";
+  const index = loadIndex(dir, { readOnly: isObserveCap });
   const wantTag = typeof tag === "string" && tag.trim() ? tag.trim().toLowerCase() : null;
   const wantSource = typeof source === "string" && source.trim() ? source.trim().toLowerCase() : null;
   const wantTrust = trust === "verified" || trust === "self_reported" || trust === "note" ? trust : null;

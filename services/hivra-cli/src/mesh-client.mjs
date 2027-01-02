@@ -13,7 +13,7 @@ import { runCaptureHook, scrubSecretsFromText } from "../../hivra-agent-link/src
 import { getAccessToken } from "../../hivra-agent-link/src/gateway-client.mjs";
 import { uploadFileToMeshGrant } from "../../hivra-agent-link/src/large-file-transfer.mjs";
 import { loadConfig as loadBrainConfig, resolveStateDir as resolveBrainStateDir } from "../../hivra-agent-link/src/key-store.mjs";
-import { classifyEphemeralEntry, formatOnlineAgentsContext, formatPeerLine } from "../../hivra-agent-link/src/peer-roster.mjs";
+import { formatOnlineAgentsContext, formatPeerLine } from "../../hivra-agent-link/src/peer-roster.mjs";
 import { loadCliConfig, loadFeatures, stripTrailingSlashes } from "./config.mjs";
 import { isReservedOrPrivateAddress } from "./egress-proxy.mjs";
 import { HubClient } from "./hub-client.mjs";
@@ -33,6 +33,7 @@ import {
 } from "./memory-bridge.mjs";
 import { evaluateCompletionGate, evaluatePreToolGuard, loadActiveContract, recordTrajectoryEvent } from "./accountability/index.mjs";
 import { isSecretPath } from "./move-engine.mjs";
+import { readAgentPolicy } from "./session-bridge.mjs";
 import {
   DEFAULT_WAKE_MAX_DURATION_MS,
   formatUntrustedPeerEnvelope,
@@ -130,14 +131,27 @@ export function meshHttpRequest({
   });
 }
 
-export async function isMeshDaemonHealthy({ socketPath = resolveMeshSocketPath(), timeoutMs = 400 } = {}) {
-  if (!fs.existsSync(socketPath) && !fs.existsSync(`${socketPath}.json`)) return false;
+export async function getMeshDaemonHealth({ socketPath = resolveMeshSocketPath(), timeoutMs = 400 } = {}) {
+  if (!fs.existsSync(socketPath) && !fs.existsSync(`${socketPath}.json`)) {
+    return { healthy: false, pid: null };
+  }
   try {
     const res = await meshHttpRequest({ socketPath, reqPath: "/v1/health", timeoutMs });
-    return res.status === 200 && Boolean(res.body?.ok);
+    if (res.status === 200 && Boolean(res.body?.ok)) {
+      return {
+        healthy: true,
+        pid: Number.isInteger(res.body?.pid) && res.body.pid > 0 ? res.body.pid : null,
+      };
+    }
+    return { healthy: false, pid: null };
   } catch {
-    return false;
+    return { healthy: false, pid: null };
   }
+}
+
+export async function isMeshDaemonHealthy({ socketPath = resolveMeshSocketPath(), timeoutMs = 400 } = {}) {
+  const health = await getMeshDaemonHealth({ socketPath, timeoutMs });
+  return health.healthy;
 }
 
 function acquireStartupLock(lockPath, staleMs = 5000) {
@@ -184,6 +198,10 @@ export async function ensureMeshDaemon({
 } = {}) {
   if (await isMeshDaemonHealthy({ socketPath })) {
     return { started: false, socketPath };
+  }
+  const policy = readAgentPolicy({ homeDir: homeDir || undefined, env });
+  if (policy?.wakeTierCap === "observe") {
+    return { started: false, socketPath, warning: 'Mesh daemon autostart is blocked under read-only ("observe") wake cap' };
   }
 
   const lockPath = `${socketPath}.start.lock`;
@@ -655,7 +673,7 @@ export async function askPeer(
     location,
     threadId,
     wake = false,
-    timeoutMs = 300_000,
+    timeoutMs,
     silenceTimeoutMs,
     maxDurationMs,
     hopDepth,
@@ -684,7 +702,7 @@ export async function askPeer(
     ? explicitMax > 0
       ? Math.max(explicitMax, Number(silenceTimeoutMs) || 0) + 10_000
       : 0
-    : Math.max(Number(timeoutMs) || 10_000, 10_000);
+    : Math.max(Number(timeoutMs) || 300_000, 10_000);
   const res = await meshHttpRequest({
     socketPath,
     method: "POST",
@@ -697,7 +715,7 @@ export async function askPeer(
       ...(location === "local" || location === "cloud" ? { location } : {}),
       kind: "question",
       wake: Boolean(wake),
-      timeout_ms: timeoutMs,
+      ...(timeoutMs !== undefined ? { timeout_ms: Number(timeoutMs) } : {}),
       ...(silenceTimeoutMs !== undefined ? { silence_timeout_ms: Number(silenceTimeoutMs) } : {}),
       ...(maxDurationMs !== undefined ? { max_duration_ms: Number(maxDurationMs) } : {}),
       hop_depth: currentDepth,
@@ -789,12 +807,12 @@ export async function replyToPeerMessage(
     withGit = true,
     ping = true,
   },
-  { socketPath = resolveMeshSocketPath(), timeoutMs = 4000, brainStateDir, fetchImpl } = {},
+  { socketPath = resolveMeshSocketPath(), timeoutMs = 4000, brainStateDir, fetchImpl, env = process.env } = {},
 ) {
   const cleanId = String(messageId || "").trim();
   if (!cleanId) throw new Error("messageId is required to reply");
   const built = buildMessageContextAndArtifacts({ cwd, body, files, memorySlugs, withGit, artifacts });
-  const effectiveFrom = fromPeerId || deriveLocalPeerId({ cwd });
+  const effectiveFrom = fromPeerId || deriveLocalPeerId({ cwd, env });
   const bundledArtifacts = await maybeBundleFilesAsArtifacts(files, built.artifacts, {
     cwd,
     fromPeerId: effectiveFrom,
@@ -988,6 +1006,9 @@ function assertSafeOutputTarget(targetPath) {
     }
     if (st.isDirectory()) {
       throw new Error(`Refusing to overwrite directory as artifact file: ${targetPath}`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular file as artifact target: ${targetPath}`);
     }
   } catch (e) {
     if (e?.code !== "ENOENT") throw e;
@@ -1463,6 +1484,7 @@ export async function fetchPeerArtifact(
   artifactId,
   {
     outputPath,
+    noDiskWrite = false,
     socketPath = resolveMeshSocketPath(),
     brainStateDir,
     fetchImpl = globalThis.fetch,
@@ -1490,13 +1512,21 @@ export async function fetchPeerArtifact(
   const safeBaseName =
     !rawBaseName || rawBaseName === "." || rawBaseName === ".." ? `${cleanId}.bin` : rawBaseName;
 
-  if (outputPath) {
-    assertSafeOutputTarget(path.resolve(outputPath));
+  const cleanOutputPath = typeof outputPath === "string" && outputPath.trim() ? outputPath.trim() : null;
+  if (cleanOutputPath && noDiskWrite) {
+    const err = new Error(
+      'Permission denied: writing fetched artifacts to disk is blocked in read-only ("observe") mode. Upgrade with: hivra setup --tier workspace-coop',
+    );
+    err.code = "permission_denied";
+    throw err;
+  }
+  if (cleanOutputPath) {
+    assertSafeOutputTarget(path.resolve(cleanOutputPath));
   }
 
   if (art?.local_blob_path && fs.existsSync(art.local_blob_path)) {
-    if (outputPath) {
-      const targetPath = path.resolve(outputPath);
+    if (cleanOutputPath) {
+      const targetPath = path.resolve(cleanOutputPath);
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       const stagingPath = path.join(
         path.dirname(targetPath),
@@ -1505,6 +1535,7 @@ export async function fetchPeerArtifact(
       try {
         fs.copyFileSync(art.local_blob_path, stagingPath, fs.constants.COPYFILE_EXCL);
         try { fs.chmodSync(stagingPath, 0o600); } catch {}
+        assertSafeOutputTarget(targetPath);
         fs.renameSync(stagingPath, targetPath);
       } catch (err) {
         try { fs.unlinkSync(stagingPath); } catch {}
@@ -1516,6 +1547,14 @@ export async function fetchPeerArtifact(
   }
 
   if (download?.url) {
+    const isBinaryTarget = Boolean(art?.is_binary || cleanOutputPath);
+    if (noDiskWrite && isBinaryTarget) {
+      const err = new Error(
+        'Permission denied: downloading binary cloud artifacts to disk is blocked in read-only ("observe") mode. Upgrade with: hivra setup --tier workspace-coop',
+      );
+      err.code = "permission_denied";
+      throw err;
+    }
     const brainCfg = (() => {
       try {
         return loadBrainConfig(resolveBrainStateDir(brainStateDir));
@@ -1534,7 +1573,6 @@ export async function fetchPeerArtifact(
         try { await dlRes.body?.cancel?.(); } catch {}
         throw new Error(`Failed to download cloud artifact (HTTP ${dlRes.status})`);
       }
-      const isBinaryTarget = Boolean(art?.is_binary || outputPath);
       const effectiveMaxBytes =
         Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
           ? Number(maxBytes)
@@ -1547,8 +1585,8 @@ export async function fetchPeerArtifact(
         throw new Error(`Cloud artifact download exceeded maximum allowed size (${effectiveMaxBytes} bytes).`);
       }
       if (isBinaryTarget) {
-        if (outputPath) {
-          const targetPath = path.resolve(outputPath);
+        if (cleanOutputPath) {
+          const targetPath = path.resolve(cleanOutputPath);
           fs.mkdirSync(path.dirname(targetPath), { recursive: true });
           const stagingPath = path.join(
             path.dirname(targetPath),
@@ -1561,6 +1599,7 @@ export async function fetchPeerArtifact(
             signal: abortController.signal,
           });
           try {
+            assertSafeOutputTarget(targetPath);
             fs.renameSync(stagingPath, targetPath);
           } catch (err) {
             try { fs.unlinkSync(stagingPath); } catch {}
@@ -1596,8 +1635,8 @@ export async function fetchPeerArtifact(
     }
   }
 
-  if (outputPath && typeof art?.content === "string") {
-    const targetPath = path.resolve(outputPath);
+  if (cleanOutputPath && typeof art?.content === "string") {
+    const targetPath = path.resolve(cleanOutputPath);
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     const stagingPath = path.join(
       path.dirname(targetPath),
@@ -1605,6 +1644,7 @@ export async function fetchPeerArtifact(
     );
     try {
       fs.writeFileSync(stagingPath, art.content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      assertSafeOutputTarget(targetPath);
       fs.renameSync(stagingPath, targetPath);
     } catch (err) {
       try { fs.unlinkSync(stagingPath); } catch {}
@@ -2243,6 +2283,24 @@ function spawnDetachedHookHelper(args, { env = process.env, extraEnv = {} } = {}
   }
 }
 
+function resolveSafeCaptureStdinFile(rawPath, { brainStateDir, localMemoryDir, cliDir, homeDir, env }) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const resolved = path.resolve(rawPath.trim());
+  if (!/^cap-\d+-[0-9a-f]+\.json$/i.test(path.basename(resolved))) return null;
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const memStatus = getSharedMemoryLocalStatus({ brainStateDir, localMemoryDir, cliDir, homeDir, env });
+    const expectedTmpDir = path.join(memStatus.stateDir, "tmp");
+    const realTmp = fs.realpathSync(expectedTmpDir);
+    const realParent = fs.realpathSync(path.dirname(resolved));
+    if (realParent !== realTmp) return null;
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
 export async function runAgentHook({
   runtime = "claude",
   event = "working",
@@ -2257,24 +2315,38 @@ export async function runAgentHook({
   fetchImpl = globalThis.fetch,
   fastHookMode = false,
 } = {}) {
+  const hookPolicy = readAgentPolicy({ homeDir, env });
+  if (hookPolicy?.wakeTierCap === "observe") {
+    return { emitted: false, skipped: "observe_wake_cap", additionalContext: null };
+  }
+  const effectiveCliDir = resolveEffectiveCliDir({ cliDir, homeDir, env });
+  const resolvedLocalMemDir =
+    localMemoryDir ||
+    (brainStateDir && !env?.HIVRA_LOCAL_MEMORY_DIR ? path.join(brainStateDir, "local-memory") : undefined);
   const cleanupBgCaptureFile = () => {
     if (event === "capture-cloud-bg" && env?.HIVRA_CAPTURE_STDIN_FILE) {
-      try { fs.rmSync(env.HIVRA_CAPTURE_STDIN_FILE, { force: true }); } catch {}
+      const safeFile = resolveSafeCaptureStdinFile(env.HIVRA_CAPTURE_STDIN_FILE, {
+        brainStateDir,
+        localMemoryDir: resolvedLocalMemDir,
+        cliDir: effectiveCliDir,
+        homeDir,
+        env,
+      });
+      if (safeFile) {
+        try { fs.rmSync(safeFile, { force: true }); } catch {}
+      }
     }
   };
   if (env?.HIVRA_CAPTURE_HOOK_SKIP === "1") {
     cleanupBgCaptureFile();
     return { emitted: false, additionalContext: null };
   }
-  const effectiveCliDir = resolveEffectiveCliDir({ cliDir, homeDir, env });
+  const isObserveHost = Boolean(hookPolicy?.exists && hookPolicy.tier === "observe");
   const features = loadFeatures(effectiveCliDir);
   if (!features["agent-hooks"]) {
     cleanupBgCaptureFile();
     return { emitted: false, disabled: "agent-hooks", additionalContext: null };
   }
-  const resolvedLocalMemDir =
-    localMemoryDir ||
-    (brainStateDir && !env?.HIVRA_LOCAL_MEMORY_DIR ? path.join(brainStateDir, "local-memory") : undefined);
 
   const rawRt = String(runtime || "custom").toLowerCase();
   const normalizedRuntime = rawRt === "claude" ? "claude-code" : rawRt === "gemini" ? "gemini-cli" : rawRt;
@@ -2314,15 +2386,21 @@ export async function runAgentHook({
   const wakeEnabled = Boolean(features["peer-wake"]);
 
   if (event === "capture-cloud-bg") {
-    const stdinFile = env?.HIVRA_CAPTURE_STDIN_FILE || "";
+    const safeStdinFile = resolveSafeCaptureStdinFile(env?.HIVRA_CAPTURE_STDIN_FILE || "", {
+      brainStateDir,
+      localMemoryDir: resolvedLocalMemDir,
+      cliDir: effectiveCliDir,
+      homeDir,
+      env,
+    });
     let rawBg = env?.HIVRA_CAPTURE_STDIN || "";
-    if (!rawBg && stdinFile && fs.existsSync(stdinFile)) {
+    if (!rawBg && safeStdinFile) {
       try {
-        rawBg = fs.readFileSync(stdinFile, "utf8");
+        rawBg = fs.readFileSync(safeStdinFile, "utf8");
       } catch {
         rawBg = "";
       } finally {
-        try { fs.rmSync(stdinFile, { force: true }); } catch {}
+        try { fs.rmSync(safeStdinFile, { force: true }); } catch {}
       }
     }
     if (!rawBg) return { emitted: false };
@@ -2340,7 +2418,7 @@ export async function runAgentHook({
   }
 
   let meshSocketExists = meshEnabled && (fs.existsSync(socketPath) || fs.existsSync(`${socketPath}.json`));
-  if (meshEnabled && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
+  if (meshEnabled && !isObserveHost && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
     if (fastHookMode) {
       if (!meshSocketExists) {
         spawnDetachedHookHelper(
@@ -2374,18 +2452,17 @@ export async function runAgentHook({
     summary,
     capabilities,
   };
-  const ephemeralHookPresence = classifyEphemeralEntry(presencePayload, { homeDir });
-
-  // Single 1-RPC /v1/hook-tick (presence + inbox + sibling peers) in parallel with memory_brief on session-start
+  // Single 1-RPC /v1/hook-tick (presence + inbox + sibling peers) in parallel with memory_brief on session-start.
+  // Let the daemon perform authoritative ephemeral classification (it owns persisted aliases, allowBaseDir, and live peer state).
   const [tickRes, brief] = await Promise.all([
-    meshSocketExists && !ephemeralHookPresence.ephemeral
+    meshSocketExists
       ? meshHttpRequest({
           socketPath,
           method: "POST",
           reqPath: "/v1/hook-tick",
           body: {
             presence: presencePayload,
-            ack: wantsInbox,
+            ack: wantsInbox && !isObserveHost,
             include_peers: event === "session-start" && !isSessionResume,
             include_delta: event === "prompt",
           },
@@ -2393,7 +2470,7 @@ export async function runAgentHook({
         })
           .then((r) => (r.status === 200 ? r.body : null))
           .catch(() => {
-            if (fastHookMode && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
+            if (fastHookMode && !isObserveHost && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
               spawnDetachedHookHelper(
                 ["mesh", "start", "--socket", socketPath, "--state-dir", effectiveCliDir],
                 { env: { ...env, HOME: homeDir } },
