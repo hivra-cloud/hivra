@@ -202,6 +202,24 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       }
       return executionContext;
     };
+    const clearExecutionContextIfStale = (
+      prev: Record<string, unknown>,
+      next: Record<string, unknown>,
+    ): void => {
+      const bindingChanged =
+        prev.computer_substrate !== next.computer_substrate ||
+        prev.deployment_mode !== next.deployment_mode ||
+        prev.proxmox_host !== next.proxmox_host ||
+        prev.infrastructure_connection_id !== next.infrastructure_connection_id ||
+        prev.deployment_target_id !== next.deployment_target_id ||
+        prev.infrastructure_connection_revision !== next.infrastructure_connection_revision ||
+        prev.infrastructure_binding_token_hash !== next.infrastructure_binding_token_hash ||
+        prev.infrastructure_binding_token_enforced !== next.infrastructure_binding_token_enforced ||
+        prev.managed_provisioner_channel !== next.managed_provisioner_channel;
+      if (executionContext?.kind === "self-managed" || bindingChanged) {
+        executionContext = null;
+      }
+    };
     if (current.status === "provisioning" && current.vmid) {
       const polled = await advanceProxmoxProvisionPoll(
         userId,
@@ -211,6 +229,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       );
       if ("error" in polled) return apiError(polled.error.message, polled.error.status);
       if (polled.stop) return apiSuccess({ agent: publicAgent(polled.agent) });
+      clearExecutionContextIfStale(current, polled.agent);
       current = polled.agent;
     }
 
@@ -219,22 +238,22 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     // a poll of a sleeping agent just reports it (sleep_state is in the row).
     let awake = isAgentAwake(current);
     if (hasAgentPostReadySeedNeeds(current)) {
-      let context: HivraAgentExecutionContext;
+      let anySeedStamped = false;
       try {
-        context = await getExecutionContext();
+        const context = await getExecutionContext();
+        // Resolve once, then give every directly invoked guest seed the exact same
+        // owner-scoped execution environment. None may reconstruct ambient fleet
+        // credentials from a hostname.
+        //
+        // Shares the single-flight seeder with the host `ready` callback so a
+        // poll arriving mid-seed joins the in-flight SSH work instead of running
+        // duplicate guest writes.
+        anySeedStamped = await runAgentPostReadySeedsOnce(current, userId, context);
       } catch (contextError) {
         const safeError = describeHivraAgentExecutionContextError(contextError);
         if (safeError) return apiError(safeError.message, safeError.status);
         throw contextError;
       }
-      // Resolve once, then give every directly invoked guest seed the exact same
-      // owner-scoped execution environment. None may reconstruct ambient fleet
-      // credentials from a hostname.
-      //
-      // Shares the single-flight seeder with the host `ready` callback so a
-      // poll arriving mid-seed joins the in-flight SSH work instead of running
-      // duplicate guest writes.
-      const anySeedStamped = await runAgentPostReadySeedsOnce(current, userId, context);
       // Each seed stamps only its own column. Read the row back once so the
       // response and the Computer Contract step below see every stamp.
       if (anySeedStamped) {
@@ -272,21 +291,73 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       && current.operation_id == null
       && current.ip && current.bootstrapped_at
       && contractPlan.status === "deliverable" && contractPlan.channel === "proxmox-seed") {
-      const snapshot = current;
-      // The owner-scoped host environment is resolved only when a round trip
-      // is due, not on every page load.
+      const snapshotId = String(current.id);
+      // Re-read the live row and resolve a fresh owner-scoped execution context
+      // after the response so a concurrent stop/operation claim or credential
+      // rotation cannot be bypassed with stale pre-response state.
       runAfterResponse(
-        () => advanceProxmoxComputerContract(userId, snapshot, getExecutionContext, "auto",
-          { deadline: pollStartedAt + BACKGROUND_UPKEEP_DEADLINE_MS }),
-        { source: "hivra/agents/[id]", failureType: "computer_contract_step_skipped", userId, agentId: String(snapshot.id) },
+        async () => {
+          if (!supabaseAdmin) return;
+          const { data: latestRow, error: latestError } = await supabaseAdmin
+            .from("hivra_agents")
+            .select("*")
+            .eq("id", snapshotId)
+            .eq("user_id", userId)
+            .maybeSingle();
+          if (latestError || !latestRow) return;
+          const latest = latestRow as Record<string, unknown>;
+          if (
+            !isAgentAwake(latest) ||
+            latest.status !== "running" ||
+            (latest.desired_state !== undefined && latest.desired_state !== "running") ||
+            latest.operation_id != null ||
+            !latest.ip ||
+            !latest.bootstrapped_at
+          ) {
+            return;
+          }
+          const latestPlan = computerContractPlanFor(
+            latest as unknown as Parameters<typeof computerContractPlanFor>[0],
+          );
+          if (latestPlan.status !== "deliverable" || latestPlan.channel !== "proxmox-seed") return;
+          await advanceProxmoxComputerContract(
+            userId,
+            latest,
+            () => resolveHivraAgentExecutionContext(userId, latest),
+            "auto",
+            { deadline: pollStartedAt + BACKGROUND_UPKEEP_DEADLINE_MS },
+          );
+        },
+        { source: "hivra/agents/[id]", failureType: "computer_contract_step_skipped", userId, agentId: snapshotId },
       );
     }
 
     // Linked computers: a link that changed while this agent was stopped
     // reaches it now. Only an agent whose kit is marked out of date is read.
-    if (awake && current.status === "running" && current.ip) {
+    if (awake && current.status === "running"
+      && (current.desired_state === undefined || current.desired_state === "running")
+      && current.operation_id == null
+      && current.ip) {
       const linkAgentId = String(current.id), endpoint = agentLinkEndpoint(trustedAppOrigin() ?? resolvePublicHubOrigin(req));
       runAfterResponse(async () => {
+        if (!supabaseAdmin) return;
+        const { data: liveLinkRow, error: liveLinkError } = await supabaseAdmin
+          .from("hivra_agents")
+          .select("status, desired_state, operation_id, sleep_state, ip")
+          .eq("id", linkAgentId)
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (liveLinkError || !liveLinkRow) return;
+        const live = liveLinkRow as Record<string, unknown>;
+        if (
+          !isAgentAwake(live) ||
+          live.status !== "running" ||
+          (live.desired_state !== undefined && live.desired_state !== "running") ||
+          live.operation_id != null ||
+          !live.ip
+        ) {
+          return;
+        }
         const record = await loadKeyRecord(linkAgentId);
         if (record && record.kit_sha256 === null) await syncAgentLinkKit(userId, linkAgentId, endpoint);
       }, { source: "hivra/agents/[id]", failureType: "agent_link_kit_sync_skipped", userId, agentId: linkAgentId });

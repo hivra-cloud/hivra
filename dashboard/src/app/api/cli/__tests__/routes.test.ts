@@ -107,6 +107,7 @@ jest.mock("@/lib/hivra/agent-bootstrap-upkeep", () => ({
 }));
 
 jest.mock("@/lib/hivra/agent-execution-context", () => ({
+  ...jest.requireActual("@/lib/hivra/agent-execution-context"),
   resolveHivraAgentExecutionContext: (...args: unknown[]) => mockResolveHivraAgentExecutionContext(...args),
 }));
 
@@ -1100,5 +1101,19 @@ describe("/api/cli/* routes", () => {
     expect((await convergedRes.json()).data.computer.bootstrapped).toBe(true);
     expect(mockResolveHivraAgentExecutionContext).toHaveBeenCalledTimes(2);
     expect(mockResolveHivraAgentExecutionContext).toHaveBeenNthCalledWith(2, "user_1", convergedRow);
+
+    // 4. ProxmoxExecutionContextError during bootstrap upkeep maps to a user-safe observationError.
+    const { ProxmoxExecutionContextError } = await import("@/lib/infrastructure/proxmox-execution-context");
+    mockResolveHubUserId.mockResolvedValueOnce({ userId: "user_1", authMethod: "cli_token", scopes: ["computers:read"] });
+    mockLookup(convergedRow);
+    mockRunAgentBootstrapUpkeep.mockRejectedValueOnce(new ProxmoxExecutionContextError("connection_stale"));
+    const staleCtxRes = await getComputerById(
+      new NextRequest(`https://hivra.cloud/api/cli/computers/${computerId}`),
+      { params: Promise.resolve({ id: computerId }) },
+    );
+    expect(staleCtxRes.status).toBe(200);
+    expect((await staleCtxRes.json()).data.observationError).toBe(
+      "This agent's infrastructure connection changed. Check it again before controlling the agent.",
+    );
   });
 });

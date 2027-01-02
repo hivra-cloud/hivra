@@ -883,5 +883,29 @@ describe("POST /api/hivra/internal/provision-callback", () => {
     expect(tryAcquireTerminalConvergenceSlot("active:op:ready", 10_000)).toBeNull();
     releaseTerminalConvergenceSlot("active:op:ready", activeToken!, 10_001);
     releaseTerminalConvergenceSlot("overflow:op:ready", overflowToken!, 10_001);
+
+    // 3. 500-all-inFlight saturation: fails closed (returns null) without evicting any active inFlight entry,
+    //    and allows acquisition once an active slot completes.
+    resetProvisionCallbackConvergenceGuardForTests();
+    const activeTokens: Array<{ key: string; token: symbol }> = [];
+    for (let i = 0; i < 500; i += 1) {
+      const key = `sat-${i}:op:ready`;
+      const t = tryAcquireTerminalConvergenceSlot(key, 2_000);
+      expect(t).not.toBeNull();
+      activeTokens.push({ key, token: t! });
+    }
+    expect(tryAcquireTerminalConvergenceSlot("sat-500:op:ready", 2_001)).toBeNull();
+    // Every single one of the 500 active slots remains protected (cannot be re-acquired).
+    expect(tryAcquireTerminalConvergenceSlot("sat-0:op:ready", 20_000)).toBeNull();
+    expect(tryAcquireTerminalConvergenceSlot("sat-499:op:ready", 20_000)).toBeNull();
+    // Releasing one slot allows the 501st key to evict the completed slot and acquire cleanly.
+    releaseTerminalConvergenceSlot(activeTokens[0].key, activeTokens[0].token, 2_002);
+    const acquiredAfterRelease = tryAcquireTerminalConvergenceSlot("sat-500:op:ready", 2_003);
+    expect(acquiredAfterRelease).not.toBeNull();
+    expect(tryAcquireTerminalConvergenceSlot("sat-499:op:ready", 20_000)).toBeNull();
+    releaseTerminalConvergenceSlot("sat-500:op:ready", acquiredAfterRelease!, 2_004);
+    for (const { key, token: t } of activeTokens.slice(1)) {
+      releaseTerminalConvergenceSlot(key, t, 2_005);
+    }
   });
 });

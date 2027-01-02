@@ -2401,10 +2401,12 @@ describe("GET /api/hivra/agents/[id]", () => {
         desired_state: "running",
         operation_id: null,
         operation_kind: null,
+        ip: "10.253.0.90",
         computer_substrate: "proxmox-kvm",
         infrastructure_binding_token_enforced: true,
         template_skills: null,
       };
+      mockAgentRow = { ...baseRunningRow, bootstrapped_at: null, bankr_skills_seeded_at: null };
       const ctx = await resolveHivraAgentExecutionContext("user-free", baseRunningRow);
 
       // 1. Start a skills-only run (bootstrapped_at already set).
@@ -2539,6 +2541,7 @@ describe("GET /api/hivra/agents/[id]", () => {
       const { resolveHivraAgentExecutionContext } = await import("@/lib/hivra/agent-execution-context");
       const runningRow = {
         ...mockAgentRow,
+        id: "agent-1",
         type: "codex",
         status: "running",
         desired_state: "running",
@@ -2562,17 +2565,24 @@ describe("GET /api/hivra/agents/[id]", () => {
       mockLogHivraAgentEvent.mockClear();
 
       const recordedIsFilters: Array<[string, unknown]> = [];
-      mockSupabaseFrom.mockImplementation(() => ({
+      const recordedEqCols: string[] = [];
+      mockSupabaseFrom.mockImplementation((table: string) => ({
         select: jest.fn().mockReturnThis(),
         eq: jest.fn().mockReturnThis(),
-        maybeSingle: jest.fn(async () => ({ data: null, error: null })),
+        maybeSingle: jest.fn(async () => ({
+          data: table === "hivra_agents" ? runningRow : null,
+          error: null,
+        })),
         update: jest.fn(() => {
           const chain: Record<string, unknown> = {
             select: jest.fn(() => ({
               maybeSingle: jest.fn(async () => ({ data: null, error: null })),
             })),
           };
-          chain.eq = jest.fn(() => chain);
+          chain.eq = jest.fn((col: string) => {
+            recordedEqCols.push(col);
+            return chain;
+          });
           chain.is = jest.fn((col: string, val: unknown) => {
             recordedIsFilters.push([col, val]);
             return chain;
@@ -2589,17 +2599,79 @@ describe("GET /api/hivra/agents/[id]", () => {
         ["operation_id", null],
         ["bootstrapped_at", null],
         ["operation_id", null],
+        ["bankr_skills_seeded_at", null],
         ["operation_id", null],
+        ["template_skills_seeded_at", null],
       ]);
+      expect(recordedEqCols).not.toContain("context");
+      expect(recordedEqCols).not.toContain("name");
       expect(mockLogHivraAgentEvent).not.toHaveBeenCalled();
     });
 
-    it("chains a newer onboarding save behind an in-flight bootstrap using opaque lane identity (immune to A->B->A) and re-reads live DB state", async () => {
+    it("stamps 2000-char CJK onboarding context via response-body re-read without putting free-text columns into PostgREST PATCH URL filters", async () => {
+      const { maybeSeedBootstrap } = await import("@/lib/hivra/agent-bootstrap-upkeep");
+      const { resolveHivraAgentExecutionContext } = await import("@/lib/hivra/agent-execution-context");
+      const longCjkContext = "測".repeat(2000);
+      const runningRow = {
+        ...mockAgentRow,
+        id: "agent-1",
+        type: "codex",
+        status: "running",
+        desired_state: "running",
+        operation_id: null,
+        operation_kind: null,
+        ip: "10.253.0.90",
+        name: "長文テスト",
+        goal: "高負荷対応",
+        context: longCjkContext,
+        personality: "calm",
+        emoji: "🧭",
+        soul_prompt_id: "default",
+        computer_substrate: "proxmox-kvm",
+        infrastructure_binding_token_enforced: true,
+        bootstrapped_at: null,
+        bankr_skills_seeded_at: "2027-01-02T04:00:00.000Z",
+        template_skills_seeded_at: "2027-01-02T04:00:00.000Z",
+        template_skills: null,
+      };
+      const ctx = await resolveHivraAgentExecutionContext("user-free", runningRow);
+      mockSeedAgentBox.mockReset().mockResolvedValue({ ok: true });
+      mockLogHivraAgentEvent.mockClear();
+
+      const updateEqCols: string[] = [];
+      mockSupabaseFrom.mockImplementation((table: string) => ({
+        select: jest.fn().mockReturnThis(),
+        eq: jest.fn().mockReturnThis(),
+        maybeSingle: jest.fn(async () => ({
+          data: table === "hivra_agents" ? runningRow : null,
+          error: null,
+        })),
+        update: jest.fn(() => {
+          const chain: Record<string, unknown> = {
+            select: jest.fn(() => ({
+              maybeSingle: jest.fn(async () => ({ data: { id: runningRow.id }, error: null })),
+            })),
+          };
+          chain.eq = jest.fn((col: string) => {
+            updateEqCols.push(col);
+            return chain;
+          });
+          chain.is = jest.fn(() => chain);
+          return chain;
+        }),
+      }));
+
+      await expect(maybeSeedBootstrap(runningRow, "user-free", ctx)).resolves.toBe(true);
+      expect(updateEqCols).toEqual(["id", "user_id", "status", "desired_state", "sleep_state"]);
+      expect(mockLogHivraAgentEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("aborts bootstrap stamp on mid-SSH onboarding or BYOK key drift and does not coalesce same-model K1->K2 key rotation", async () => {
       const { runAgentPostReadySeedsOnce } = await import("@/lib/hivra/agent-bootstrap-upkeep");
       const { resolveHivraAgentExecutionContext } = await import("@/lib/hivra/agent-execution-context");
-      let finishFirstBootstrap: (value: { ok: boolean }) => void = () => undefined;
+      let finishFirstSeed: (value: { ok: boolean }) => void = () => undefined;
       mockSeedAgentBox.mockReset()
-        .mockImplementationOnce(() => new Promise((resolve) => { finishFirstBootstrap = resolve; }))
+        .mockImplementationOnce(() => new Promise((resolve) => { finishFirstSeed = resolve; }))
         .mockResolvedValue({ ok: true });
       mockLogHivraAgentEvent.mockClear();
 
@@ -2617,30 +2689,105 @@ describe("GET /api/hivra/agents/[id]", () => {
         bankr_skills_seeded_at: "2027-01-02T04:00:00.000Z",
         template_skills_seeded_at: "2027-01-02T04:00:00.000Z",
         template_skills: null,
+        llm_config: { provider: "venice", mode: "byok", model: "llama-3.3-70b" },
       };
-      mockAgentRow = { ...baseRunningRow, goal: null, context: null };
-      const ctx = await resolveHivraAgentExecutionContext("user-free", baseRunningRow);
+      const rowK1 = { ...baseRunningRow, llm_api_key_encrypted: "enc-key-v1" };
+      const rowK2 = { ...baseRunningRow, llm_api_key_encrypted: "enc-key-v2" };
+      const ctx = await resolveHivraAgentExecutionContext("user-free", rowK1);
+
+      // 1. Out-of-band mid-SSH drift (DB changes from K1 to K2 before stamp) must abort stamp without emitting bootstrapped.
+      mockAgentRow = rowK1;
+      const driftedRun = runAgentPostReadySeedsOnce(rowK1, "user-free", ctx);
+      for (let i = 0; i < 20 && mockSeedAgentBox.mock.calls.length === 0; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      mockAgentRow = rowK2;
+      finishFirstSeed({ ok: true });
+      await expect(driftedRun).resolves.toBe(false);
+      expect(mockLogHivraAgentEvent).not.toHaveBeenCalled();
+
+      // 2. Same-model BYOK key rotation (K1 -> K2) must NOT coalesce onto an in-flight K1 lane.
+      let finishK1: (value: { ok: boolean }) => void = () => undefined;
+      mockSeedAgentBox.mockReset()
+        .mockImplementationOnce(() => new Promise((resolve) => { finishK1 = resolve; }))
+        .mockResolvedValue({ ok: true });
+      mockAgentRow = rowK1;
+      const k1Run = runAgentPostReadySeedsOnce(rowK1, "user-free", ctx);
+      for (let i = 0; i < 20 && mockSeedAgentBox.mock.calls.length === 0; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      mockAgentRow = rowK2;
+      const k2Run = runAgentPostReadySeedsOnce(rowK2, "user-free", ctx);
+      finishK1({ ok: true });
+      const [k1Res, k2Res] = await Promise.all([k1Run, k2Run]);
+      expect(k1Res).toBe(false);
+      expect(k2Res).toBe(true);
+      expect(mockSeedAgentBox).toHaveBeenCalledTimes(2);
+      expect(mockLogHivraAgentEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("chains a newer onboarding save behind an in-flight bootstrap, short-circuits superseded middle waiters in O(1), and re-resolves fresh execution context", async () => {
+      const { runAgentPostReadySeedsOnce } = await import("@/lib/hivra/agent-bootstrap-upkeep");
+      const { resolveHivraAgentExecutionContext } = await import("@/lib/hivra/agent-execution-context");
+      let finishFirstBootstrap: (value: { ok: boolean }) => void = () => undefined;
+      mockSeedAgentBox.mockReset()
+        .mockImplementationOnce(() => new Promise((resolve) => { finishFirstBootstrap = resolve; }))
+        .mockResolvedValue({ ok: true });
+      mockLogHivraAgentEvent.mockClear();
+
+      const selfManagedBaseRow = {
+        ...mockAgentRow,
+        type: "codex",
+        status: "running",
+        desired_state: "running",
+        operation_id: null,
+        operation_kind: null,
+        ip: "10.253.0.90",
+        deployment_mode: "self-managed",
+        proxmox_host: "__hivra_self_managed_no_ambient_authority__",
+        infrastructure_connection_id: "11111111-1111-4111-8111-111111111111",
+        deployment_target_id: "22222222-2222-4222-8222-222222222222",
+        infrastructure_connection_revision: 3,
+        computer_substrate: "proxmox-kvm",
+        infrastructure_binding_token_enforced: true,
+        bootstrapped_at: null,
+        bankr_skills_seeded_at: "2027-01-02T04:00:00.000Z",
+        template_skills_seeded_at: "2027-01-02T04:00:00.000Z",
+        template_skills: null,
+      };
+      mockResolveSelfManagedProxmoxExecutionContext
+        .mockReset()
+        .mockResolvedValueOnce({ ...selfManagedContext(), connectionRevision: 3 })
+        .mockResolvedValueOnce({ ...selfManagedContext(), connectionRevision: 4 });
+      mockAgentRow = { ...selfManagedBaseRow, goal: null, context: null };
+      const initialCtx = await resolveHivraAgentExecutionContext("user-free", selfManagedBaseRow);
 
       // Start initial bootstrap with empty onboarding fields (A).
-      const staleRun = runAgentPostReadySeedsOnce({ ...baseRunningRow, goal: null, context: null }, "user-free", ctx);
+      const staleRun = runAgentPostReadySeedsOnce({ ...selfManagedBaseRow, goal: null, context: null }, "user-free", initialCtx);
       for (let i = 0; i < 20 && mockSeedAgentBox.mock.calls.length === 0; i += 1) {
         await new Promise((resolve) => setImmediate(resolve));
       }
       expect(mockSeedAgentBox).toHaveBeenCalledTimes(1);
 
-      // Newer onboarding answers (B) arrive mid-flight and persist to DB: must queue behind staleRun.
-      mockAgentRow = { ...baseRunningRow, goal: "ship", context: "new onboarding context" };
+      // Newer onboarding answers (B) + rotated host connection revision arrive mid-flight and persist to DB.
+      mockAgentRow = {
+        ...selfManagedBaseRow,
+        infrastructure_connection_revision: 4,
+        goal: "ship",
+        context: "new onboarding context",
+      };
       const updatedRun = runAgentPostReadySeedsOnce(
-        { ...baseRunningRow, goal: "ship", context: "new onboarding context" },
+        { ...selfManagedBaseRow, goal: "ship", context: "new onboarding context" },
         "user-free",
-        ctx,
+        initialCtx,
       );
-      // Even if a stale A snapshot arrives right after (A -> B -> A), staleRun's opaque token
-      // is no longer active so staleRun cannot prematurely stamp bootstrapped_at.
+      // Even if a stale A snapshot arrives right after (A -> B -> A), superseded middle run (token2)
+      // short-circuits in O(1) without SSH/DB writes, and final run (token3) re-reads live DB row B
+      // + re-resolves fresh execution context (revision 4).
       const lateStaleSnapshotRun = runAgentPostReadySeedsOnce(
-        { ...baseRunningRow, goal: null, context: null },
+        { ...selfManagedBaseRow, goal: null, context: null },
         "user-free",
-        ctx,
+        initialCtx,
       );
       expect(mockSeedAgentBox).toHaveBeenCalledTimes(1);
 
@@ -2650,16 +2797,133 @@ describe("GET /api/hivra/agents/[id]", () => {
         updatedRun,
         lateStaleSnapshotRun,
       ]);
-      // Stale run (token1) and superseded middle run (token2) skip stamping; the final queued
-      // entry (token3) re-reads live DB row B (never pushing stale A) and stamps bootstrapped_at once.
       expect(staleResult).toBe(false);
       expect(updatedResult).toBe(false);
       expect(lateStaleResult).toBe(true);
-      expect(mockSeedAgentBox.mock.calls[mockSeedAgentBox.mock.calls.length - 1][0]).toMatchObject({
+      expect(mockSeedAgentBox).toHaveBeenCalledTimes(2);
+      expect(mockSeedAgentBox.mock.calls[1][0]).toMatchObject({
         goal: "ship",
         context: "new onboarding context",
       });
+      expect(mockSeedAgentBox.mock.calls[1][1]).toMatchObject({
+        connectionRevision: 4,
+      });
+      expect(mockResolveSelfManagedProxmoxExecutionContext).toHaveBeenCalledTimes(2);
+      expect(mockResolveSelfManagedProxmoxExecutionContext).toHaveBeenNthCalledWith(
+        2,
+        "user-free",
+        expect.objectContaining({ expectedConnectionRevision: 4 }),
+      );
       expect(mockLogHivraAgentEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it("refreshes executionContext after poll convergence and inside Computer Contract runAfterResponse on GET /api/hivra/agents/[id]", async () => {
+      mockAfterResponse.mockReset();
+      mockAdvanceComputerContract.mockReset().mockResolvedValue({ kind: "tracked" });
+      mockSeedAgentBox.mockReset().mockResolvedValue({ ok: true });
+      const READY = JSON.stringify({
+        vmid: 1090,
+        ready: true,
+        agent_kind: "codex",
+        chat_url: "https://box.example.com",
+        ip: "10.253.0.90",
+      });
+      const secretHex = "c".repeat(64);
+      mockRunProxmoxHostScript
+        .mockReset()
+        .mockResolvedValueOnce({
+          ok: true,
+          stdout: `${READY}\nHIVRA_PROVIDER_OWNERSHIP ${OPERATION_ID}\nHIVRA_PROVISION_SECRET ${secretHex}\n`,
+          stderr: "",
+        })
+        .mockResolvedValue({ ok: true, stdout: "", stderr: "" });
+      mockAgentRow = {
+        ...mockAgentRow,
+        type: "codex",
+        status: "provisioning",
+        desired_state: "running",
+        operation_id: OPERATION_ID,
+        operation_kind: "provision",
+        operation_payload: null,
+        allocation_operation_id: OPERATION_ID,
+        deployment_mode: "self-managed",
+        proxmox_host: "__hivra_self_managed_no_ambient_authority__",
+        infrastructure_connection_id: "11111111-1111-4111-8111-111111111111",
+        deployment_target_id: "22222222-2222-4222-8222-222222222222",
+        infrastructure_connection_revision: 3,
+        computer_substrate: "proxmox-kvm",
+        infrastructure_binding_token_enforced: true,
+        bootstrapped_at: null,
+        bankr_skills_seeded_at: "2027-01-02T04:00:00.000Z",
+        template_skills_seeded_at: "2027-01-02T04:00:00.000Z",
+      };
+      mockResolveSelfManagedProxmoxExecutionContext
+        .mockReset()
+        .mockResolvedValueOnce({ ...selfManagedContext(), connectionRevision: 3 })
+        .mockResolvedValueOnce({ ...selfManagedContext(), connectionRevision: 4 })
+        .mockResolvedValueOnce({ ...selfManagedContext(), connectionRevision: 5 });
+
+      const res = await poll();
+      expect(res.status).toBe(200);
+      // 1st resolution for poll convergence, 2nd fresh resolution for post-ready bootstrap seeding.
+      expect(mockResolveSelfManagedProxmoxExecutionContext).toHaveBeenCalledTimes(2);
+      expect(mockSeedAgentBox).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "agent-1" }),
+        expect.objectContaining({ connectionRevision: 4 }),
+      );
+
+      // Computer Contract runAfterResponse re-reads the live row and resolves fresh execution context (revision 5).
+      await runAfterResponseTasks();
+      expect(mockAdvanceComputerContract).toHaveBeenCalledTimes(1);
+      const getContractCtx = mockAdvanceComputerContract.mock.calls[0][2] as () => Promise<Record<string, unknown>>;
+      await expect(getContractCtx()).resolves.toMatchObject({ connectionRevision: 5 });
+      expect(mockResolveSelfManagedProxmoxExecutionContext).toHaveBeenCalledTimes(3);
+
+      // If the computer transitions to desired_state="stopped" before runAfterResponse executes, contract delivery aborts.
+      mockAfterResponse.mockReset();
+      mockAdvanceComputerContract.mockReset();
+      const res2 = await poll();
+      expect(res2.status).toBe(200);
+      mockAgentRow = { ...mockAgentRow, desired_state: "stopped" };
+      await runAfterResponseTasks();
+      expect(mockAdvanceComputerContract).not.toHaveBeenCalled();
+
+      // If a queued chained bootstrap run encounters a revoked/stale self-managed connection,
+      // GET /api/hivra/agents/[id] maps ProxmoxExecutionContextError to HTTP 409 instead of 500.
+      const { ProxmoxExecutionContextError } = await import("@/lib/infrastructure/proxmox-execution-context");
+      let finishActiveSeed: (value: { ok: boolean }) => void = () => undefined;
+      mockSeedAgentBox.mockReset().mockImplementationOnce(
+        () => new Promise((resolve) => { finishActiveSeed = resolve; }),
+      );
+      mockResolveSelfManagedProxmoxExecutionContext
+        .mockReset()
+        .mockResolvedValueOnce({ ...selfManagedContext(), connectionRevision: 4 })
+        .mockResolvedValueOnce({ ...selfManagedContext(), connectionRevision: 4 })
+        .mockRejectedValueOnce(new ProxmoxExecutionContextError("connection_stale"));
+      mockAgentRow = {
+        ...mockAgentRow,
+        status: "running",
+        desired_state: "running",
+        operation_id: null,
+        operation_kind: null,
+        bootstrapped_at: null,
+        goal: "initial",
+      };
+      const firstPoll = poll();
+      for (let i = 0; i < 20 && mockSeedAgentBox.mock.calls.length === 0; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      mockAgentRow = { ...mockAgentRow, goal: "updated" };
+      const queuedPoll = poll();
+      for (let i = 0; i < 20 && mockResolveSelfManagedProxmoxExecutionContext.mock.calls.length < 2; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      finishActiveSeed({ ok: true });
+      const [firstPollRes, queuedPollRes] = await Promise.all([firstPoll, queuedPoll]);
+      expect(firstPollRes.status).toBe(200);
+      expect(queuedPollRes.status).toBe(409);
+      expect((await queuedPollRes.json()).error).toContain("infrastructure connection changed");
+      expect(mockResolveSelfManagedProxmoxExecutionContext).toHaveBeenCalledTimes(3);
     });
   });
 });
