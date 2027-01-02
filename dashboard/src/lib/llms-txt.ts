@@ -31,7 +31,7 @@ export interface LlmsTxtSection {
 // The curated public surfaces, grouped. Site-relative paths are resolved to
 // absolute SITE_URL-based URLs by buildLlmsTxt; the source links are absolute
 // GitHub URLs. Every link is a real public page.
-export const PUBLIC_REPOSITORY_URL = "https://github.com/ashneil12/hivra";
+export const PUBLIC_REPOSITORY_URL = "https://github.com/hivra-cloud/hivra";
 
 /** "A", "A and B" or "A, B and C". */
 function joinNames(names: readonly string[]): string {
@@ -67,6 +67,7 @@ export function llmsTxtSections(
       heading: "Product",
       links: [
         { label: "Home", path: "/", note: "Launch an agent on a computer of its own, or start with a computer and use it yourself, on Hivra Cloud, your own server or self-hosted" },
+        { label: "Plain-text overview", path: "/hivra.txt", note: "Concise plain-text summary of Hivra capabilities, pricing, self-host options, and CLI/MCP quickstart links" },
         { label: "Linux sandboxes", path: "/sandboxes", note: "Compare gVisor isolation, persistent files and managed Light access with a full KVM computer" },
         { label: "Agent catalog", path: "/agents", note: "Available agents, where each one runs and how its model access works" },
         { label: "Set up from your coding agent", path: "/setup.md", note: "Step-by-step instructions for an AI coding agent (Claude Code, Codex, Cursor) to set its person up with an agent on Hivra, and to carry its current work over" },
