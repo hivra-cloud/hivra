@@ -26,6 +26,7 @@ HIVRA_MANIFEST_MAX_BYTES=65536
 HIVRA_TARBALL_MAX_BYTES=26214400
 HIVRA_STAGE_DIR=""
 HIVRA_PREV_DIR=""
+HIVRA_HAD_PREV=0
 HIVRA_SWAP_IN_PROGRESS=0
 HIVRA_BIN_TMP=""
 HIVRA_CREATED_HIVRA_DIR=0
@@ -54,13 +55,25 @@ EOF_HIVRA_RELEASE_KEYS
 cleanup_stage() {
   sig_rc="${1:-}"
   trap - EXIT INT TERM
-  if [ "$HIVRA_SWAP_IN_PROGRESS" -eq 1 ] && [ -n "${HIVRA_PREV_DIR:-}" ] && [ -e "$HIVRA_PREV_DIR" ] && [ ! -e "$HOME/.hivra/cli" ]; then
-    mv -- "$HIVRA_PREV_DIR" "$HOME/.hivra/cli" 2>/dev/null || true
+  if [ "$HIVRA_SWAP_IN_PROGRESS" -eq 1 ]; then
+    if [ -n "${HIVRA_PREV_DIR:-}" ] && [ -e "$HIVRA_PREV_DIR" ]; then
+      if [ -d "$HOME/.hivra/cli" ] && [ ! -L "$HOME/.hivra/cli" ]; then
+        chmod -R u+rwX "$HOME/.hivra/cli" 2>/dev/null || true
+        rm -rf -- "$HOME/.hivra/cli" 2>/dev/null || true
+      fi
+      if [ ! -e "$HOME/.hivra/cli" ]; then
+        mv -- "$HIVRA_PREV_DIR" "$HOME/.hivra/cli" 2>/dev/null || true
+      fi
+    elif [ "$HIVRA_HAD_PREV" -eq 0 ] && [ -d "$HOME/.hivra/cli" ] && [ ! -L "$HOME/.hivra/cli" ]; then
+      chmod -R u+rwX "$HOME/.hivra/cli" 2>/dev/null || true
+      rm -rf -- "$HOME/.hivra/cli" 2>/dev/null || true
+    fi
   fi
-  if [ -n "${HIVRA_BIN_TMP:-}" ] && [ -L "$HIVRA_BIN_TMP" ]; then
+  if [ -n "${HIVRA_BIN_TMP:-}" ] && { [ -L "$HIVRA_BIN_TMP" ] || [ -e "$HIVRA_BIN_TMP" ]; }; then
     rm -f -- "$HIVRA_BIN_TMP" 2>/dev/null || true
   fi
   if [ -n "${HIVRA_STAGE_DIR:-}" ] && [ -d "$HIVRA_STAGE_DIR" ]; then
+    chmod -R u+rwX "$HIVRA_STAGE_DIR" 2>/dev/null || true
     rm -rf -- "$HIVRA_STAGE_DIR" 2>/dev/null || true
   fi
   if [ "$HIVRA_INSTALL_SUCCEEDED" -eq 0 ] && [ "$HIVRA_CREATED_HIVRA_DIR" -eq 1 ] && [ -d "$HOME/.hivra" ]; then
@@ -136,9 +149,9 @@ compute_sha256() {
   esac
   digest=""
   if command -v sha256sum >/dev/null 2>&1; then
-    digest="$(sha256sum "$target_file" </dev/null | awk '{print $1}' | LC_ALL=C tr 'A-F' 'a-f')"
+    digest="$(sha256sum < "$target_file" | awk '{print $1}' | LC_ALL=C tr 'A-F' 'a-f')"
   elif command -v shasum >/dev/null 2>&1; then
-    digest="$(shasum -a 256 "$target_file" </dev/null | awk '{print $1}' | LC_ALL=C tr 'A-F' 'a-f')"
+    digest="$(shasum -a 256 < "$target_file" | awk '{print $1}' | LC_ALL=C tr 'A-F' 'a-f')"
   elif command -v openssl >/dev/null 2>&1; then
     digest="$(openssl dgst -sha256 < "$target_file" | awk '{print $NF}' | LC_ALL=C tr 'A-F' 'a-f')"
   else
@@ -195,33 +208,22 @@ check_environment_guards() {
     fail_unchanged "Refusing to install with HOME=/."
   fi
 
-  if [ -L "$HOME/.hivra" ]; then
-    fail_unchanged "Refusing to follow symlink at $HOME/.hivra."
-  fi
-  if [ -e "$HOME/.hivra" ] && [ ! -d "$HOME/.hivra" ]; then
-    fail_unchanged "Existing $HOME/.hivra is not a directory."
-  fi
-  if [ -L "$HOME/.hivra/cli" ]; then
-    fail_unchanged "Refusing to follow symlink at $HOME/.hivra/cli."
-  fi
-  if [ -e "$HOME/.hivra/cli" ] && [ ! -d "$HOME/.hivra/cli" ]; then
-    fail_unchanged "Existing $HOME/.hivra/cli is not a directory."
-  fi
-  if [ -L "$HOME/.local" ]; then
-    fail_unchanged "Refusing to follow symlink at $HOME/.local."
-  fi
-  if [ -e "$HOME/.local" ] && [ ! -d "$HOME/.local" ]; then
-    fail_unchanged "Existing $HOME/.local is not a directory."
-  fi
-  if [ -L "$HOME/.local/bin" ]; then
-    fail_unchanged "Refusing to follow symlink at $HOME/.local/bin."
-  fi
-  if [ -e "$HOME/.local/bin" ] && [ ! -d "$HOME/.local/bin" ]; then
-    fail_unchanged "Existing $HOME/.local/bin is not a directory."
-  fi
-  if [ -d "$HOME/.local/bin" ] && [ ! -w "$HOME/.local/bin" ]; then
-    fail_unchanged "Directory $HOME/.local/bin is not writable."
-  fi
+  for guard_dir in "$HOME/.hivra" "$HOME/.hivra/cli" "$HOME/.local" "$HOME/.local/bin"; do
+    if [ -L "$guard_dir" ]; then
+      fail_unchanged "Refusing to follow symlink at $guard_dir."
+    fi
+    if [ -e "$guard_dir" ] && [ ! -d "$guard_dir" ]; then
+      fail_unchanged "Existing $guard_dir is not a directory."
+    fi
+    if [ -d "$guard_dir" ]; then
+      if [ ! -O "$guard_dir" ]; then
+        fail_unchanged "Directory $guard_dir is not owned by the current user (uid $(id -u))."
+      fi
+      if [ ! -w "$guard_dir" ]; then
+        fail_unchanged "Directory $guard_dir is not writable."
+      fi
+    fi
+  done
 }
 
 check_bin_target_safe() {
@@ -265,11 +267,17 @@ extract_pinned_keys() {
   chmod 0700 "$keys_dir"
   release_keys | HIVRA_KEYS_DIR="$keys_dir" awk '
     BEGIN { out_dir = ENVIRON["HIVRA_KEYS_DIR"]; kid = ""; active = 0; count = 0 }
-    /^# kid:[A-Za-z0-9._-]+$/ {
+    /^# kid:/ {
+      if (active) exit 7
+      if (kid != "") exit 9
+      if ($0 !~ /^# kid:[A-Za-z0-9][A-Za-z0-9._-]*$/) exit 6
       kid = substr($0, 7)
+      if (kid in seen_kids) exit 8
+      seen_kids[kid] = 1
       next
     }
     /^-----BEGIN PUBLIC KEY-----$/ {
+      if (active) exit 11
       if (kid == "") exit 2
       file = out_dir "/" kid ".pub"
       print $0 > file
@@ -292,6 +300,7 @@ extract_pinned_keys() {
     }
     END {
       if (active) exit 4
+      if (kid != "") exit 10
       if (count < 1) exit 5
     }
   '
@@ -393,15 +402,14 @@ manifest_field() {
 
 validate_tarball_entries() {
   tgz_file="$1"
-  # 1. Strict path-only check (fails if tar itself exits non-zero)
-  if ! tar_names="$(tar -tzf "$tgz_file" </dev/null 2>/dev/null)"; then
+  # 1. Strict path-only check (fails if tar itself exits non-zero; -f - avoids tar colon/backslash quirks)
+  if ! tar_names="$(tar -tzf - < "$tgz_file" 2>/dev/null)"; then
     fail_unchanged "Downloaded archive is unreadable."
   fi
   if [ -z "$tar_names" ]; then
     fail_unchanged "Downloaded archive is empty."
   fi
   if ! printf '%s\n' "$tar_names" | awk '
-    NF == 0 { next }
     /^\// { exit 20 }
     /(^|\/)\.\.(\/|$)/ { exit 21 }
     !/^package(\/|$)/ { exit 22 }
@@ -413,11 +421,10 @@ validate_tarball_entries() {
 
   # 2. Verbose listing check BEFORE extraction: reject symlinks, hardlinks,
   #    devices, FIFOs, and setuid/setgid/sticky mode bits.
-  if ! tar_verbose="$(tar -tvzf "$tgz_file" </dev/null 2>/dev/null)"; then
+  if ! tar_verbose="$(tar -tvzf - < "$tgz_file" 2>/dev/null)"; then
     fail_unchanged "Downloaded archive failed verbose entry inspection."
   fi
   if ! printf '%s\n' "$tar_verbose" | awk '
-    NF == 0 { next }
     {
       mode = $1
       first = substr(mode, 1, 1)
@@ -544,6 +551,7 @@ main() {
     --tlsv1.2 \
     --max-redirs 5 \
     --connect-timeout 20 \
+    --max-time 60 \
     --speed-limit 1024 \
     --speed-time 30 \
     --retry 3 \
@@ -600,6 +608,7 @@ main() {
     --tlsv1.2 \
     --max-redirs 5 \
     --connect-timeout 20 \
+    --max-time 300 \
     --speed-limit 1024 \
     --speed-time 30 \
     --retry 3 \
@@ -619,7 +628,7 @@ main() {
 
   extract_dir="$HIVRA_STAGE_DIR/extract"
   mkdir -m 0700 -- "$extract_dir"
-  if ! tar -xzof "$tarball_file" -C "$extract_dir" </dev/null; then
+  if ! (cd "$extract_dir" && tar -xzof - < "$tarball_file"); then
     fail_unchanged "Failed to extract Hivra CLI archive."
   fi
 
@@ -627,12 +636,20 @@ main() {
     fail_unchanged "Extracted archive is missing a valid package/ directory."
   fi
 
-  # Defense-in-depth post-extract scan: reject symlinks, devices, FIFOs, and hardlinks.
-  if [ -n "$(find "$extract_dir/package" \( ! -type f ! -type d \) -o \( -type f -links +1 \) 2>/dev/null)" ]; then
-    fail_unchanged "Extracted archive contains disallowed non-regular or hardlinked entries."
+  # Normalize permissions BEFORE post-extract inspection so 0000/0100 directories
+  # cannot hide symlinks/hardlinks behind find EACCES.
+  if ! chmod -R u+rwX,go-w "$extract_dir/package" </dev/null; then
+    fail_unchanged "Failed to normalize permissions on extracted archive."
   fi
 
-  chmod -R go-w "$extract_dir/package"
+  # Defense-in-depth post-extract scan: reject symlinks, devices, FIFOs, and hardlinks.
+  # Fail closed if find exits non-zero (never discard find failures silently).
+  if ! bad_entries="$(find "$extract_dir/package" \( ! -type f ! -type d \) -o \( -type f -links +1 \) </dev/null)"; then
+    fail_unchanged "Post-extract security scan failed on extracted archive."
+  fi
+  if [ -n "$bad_entries" ]; then
+    fail_unchanged "Extracted archive contains disallowed non-regular or hardlinked entries."
+  fi
 
   staged_cli="$HIVRA_STAGE_DIR/cli"
   mv -- "$extract_dir/package" "$staged_cli"
@@ -642,34 +659,45 @@ main() {
   fi
   chmod 0755 "$staged_cli/bin/hivra.mjs"
 
-  # Same-filesystem atomic swap with rollback into ~/.hivra/cli (prev lives inside unique stage dir).
+  # Prepare ~/.local/bin before mutating ~/.hivra/cli so read-only parent dirs fail early.
+  if [ ! -d "$HOME/.local/bin" ]; then
+    if ! mkdir -p -- "$HOME/.local/bin"; then
+      fail_unchanged "Failed to create $HOME/.local/bin."
+    fi
+  fi
+
+  # Same-filesystem atomic swap with rollback into ~/.hivra/cli + ~/.local/bin/hivra.
+  # Arm HIVRA_SWAP_IN_PROGRESS before the first mv and hold it until symlink swap succeeds.
   HIVRA_PREV_DIR="$HIVRA_STAGE_DIR/prev"
-  had_prev=0
+  HIVRA_HAD_PREV=0
   if [ -d "$HOME/.hivra/cli" ]; then
+    HIVRA_HAD_PREV=1
+  fi
+  HIVRA_SWAP_IN_PROGRESS=1
+
+  if [ "$HIVRA_HAD_PREV" -eq 1 ]; then
     if ! mv -- "$HOME/.hivra/cli" "$HIVRA_PREV_DIR"; then
+      HIVRA_SWAP_IN_PROGRESS=0
       fail_unchanged "Failed to stage backup of existing $HOME/.hivra/cli."
     fi
-    had_prev=1
-    HIVRA_SWAP_IN_PROGRESS=1
   fi
 
   if ! mv -- "$staged_cli" "$HOME/.hivra/cli"; then
-    if [ "$had_prev" -eq 1 ] && [ -e "$HIVRA_PREV_DIR" ]; then
-      mv -- "$HIVRA_PREV_DIR" "$HOME/.hivra/cli" 2>/dev/null || true
-    fi
-    HIVRA_SWAP_IN_PROGRESS=0
     fail_unchanged "Failed to install staged CLI into $HOME/.hivra/cli."
   fi
-  HIVRA_SWAP_IN_PROGRESS=0
 
-  if [ ! -d "$HOME/.local/bin" ]; then
-    mkdir -p -- "$HOME/.local/bin"
+  if ! HIVRA_BIN_TMP="$(mktemp "$HOME/.local/bin/.hivra.tmp.XXXXXX")"; then
+    fail_unchanged "Failed to create temporary symlink path in $HOME/.local/bin."
   fi
-  HIVRA_BIN_TMP="$(mktemp "$HOME/.local/bin/.hivra.tmp.XXXXXX")"
   rm -f -- "$HIVRA_BIN_TMP"
-  ln -s -- "$HOME/.hivra/cli/bin/hivra.mjs" "$HIVRA_BIN_TMP"
-  mv -f -- "$HIVRA_BIN_TMP" "$HOME/.local/bin/hivra"
+  if ! ln -s -- "$HOME/.hivra/cli/bin/hivra.mjs" "$HIVRA_BIN_TMP"; then
+    fail_unchanged "Failed to create temporary symlink in $HOME/.local/bin."
+  fi
+  if ! mv -f -- "$HIVRA_BIN_TMP" "$HOME/.local/bin/hivra"; then
+    fail_unchanged "Failed to activate $HOME/.local/bin/hivra symlink."
+  fi
   HIVRA_BIN_TMP=""
+  HIVRA_SWAP_IN_PROGRESS=0
   HIVRA_INSTALL_SUCCEEDED=1
 
   printf 'Installed Hivra CLI v%s (verified key %s, sha256 %s)\n' "$manifest_version" "$VERIFIED_KID" "$actual_sha256"
