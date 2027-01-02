@@ -8624,3 +8624,378 @@ test("Issue #1767 Round 3: mesh restart omitted homeDir, isSelfSession cloud/sib
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("#1767 Round 4 regressions: default-deny CLI observe wake-cap allowlist, deep shadow-HOME TCC filter + NFC keys, uppercase observe guards, share/resolver structured errors, and --json term help", async () => {
+  const { startMeshDaemon } = await import("../src/mesh-daemon.mjs");
+  const { prepareTccSafeWakeHome, findTccLinkedSkillEntries } = await import("../src/mesh-wake.mjs");
+  const { writeAgentPolicy, readAgentPolicy } = await import("../src/session-bridge.mjs");
+  const { saveFeatures, loadFeatures } = await import("../src/config.mjs");
+  const { applyFeatureToggle } = await import("../src/features.mjs");
+  const { callHubTool } = await import("../src/mcp-server.mjs");
+  const { handleMeshMcpToolCall } = await import("../src/mesh-mcp.mjs");
+  const { stageSingleSuiteRepo } = await import("../../../scripts/release/stage-hivra-suite-repos.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hivra-1767-r4-"));
+  const stagedMeshDir = path.join(tmpDir, "staged-hivra-mesh");
+  stageSingleSuiteRepo("hivra-mesh", { outDir: stagedMeshDir, verify: false, runGitleaks: false });
+  const { runMeshCli } = await import(path.join(stagedMeshDir, "bin", "hivra-mesh.mjs"));
+  const homeDir = path.join(tmpDir, "home");
+  const cliDir = path.join(homeDir, ".hivra");
+  const workDir = path.join(tmpDir, "work");
+  const sock = path.join(tmpDir, "mesh.sock");
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".local", "bin"), { recursive: true });
+
+  const captureOut = () => {
+    let buf = "";
+    return { stream: { write: (s) => { buf += String(s); } }, read: () => buf };
+  };
+
+  let daemon = null;
+  let stubbornServer = null;
+  try {
+    writeAgentPolicy("observe", { homeDir });
+    saveFeatures({ "agent-mesh": true, "shared-memory": true }, cliDir);
+
+    // Plant a fake hivra-session companion binary that creates a marker if ever executed
+    const sessionMarker = path.join(tmpDir, "session-executed.marker");
+    const fakeSessionBin = path.join(homeDir, ".local", "bin", "hivra-session");
+    fs.writeFileSync(fakeSessionBin, `#!/bin/sh\ntouch "${sessionMarker}"\nexit 0\n`, { mode: 0o755 });
+
+    const observeEnv = {
+      ...process.env,
+      HOME: homeDir,
+      HIVRA_MESH_SOCKET: sock,
+      HIVRA_WAKE_TIER_CAP: "observe",
+    };
+
+    // 1. P0 BLOCKER: default-deny read-only top-level allowlist under HIVRA_WAKE_TIER_CAP=observe
+    const ckMarker = path.join(tmpDir, "checkpoint-shell.marker");
+    const verifyMarker = path.join(tmpDir, "verify-shell.marker");
+    const bundlePath = path.join(tmpDir, "doctor-bundle.json");
+    const blockedCmds = [
+      ["login", "--token", "hvk_test_token_123456", "--url", "https://hivra.cloud", "--tier", "fleet-operator", "--json"],
+      ["checkpoint", "--goal", "test", "--run", `touch "${ckMarker}"`, "--cwd", workDir, "--json"],
+      ["verify", "run", `touch "${verifyMarker}"`, "--cwd", workDir, "--json"],
+      ["mem", "remember", "Hack", "--slug", "hack-note", "--body", "bad", "--cwd", workDir, "--json"],
+      ["mem", "mode", "off", "--json"],
+      ["mem", "--json"],
+      ["contract", "init", "--goal", "escalate", "--cwd", workDir, "--json"],
+      ["doctor", "--bundle", bundlePath, "--json"],
+      ["do", "echo", "hello"],
+      ["--json", "do", "echo", "hello"],
+      ["hook", "osc7501", "--json"],
+      ["hook", "OSC7577", "--json"],
+    ];
+    for (const argv of blockedCmds) {
+      const out = captureOut();
+      const rc = await runCli(argv, { homeDir, cliDir, env: observeEnv, stdout: out.stream, stderr: captureOut().stream });
+      assert.equal(rc, 1, `Expected observe wake-cap denial for: hivra ${argv.join(" ")}`);
+      if (argv.includes("--json")) {
+        const parsed = JSON.parse(out.read());
+        assert.equal(parsed.code, "permission_denied", `Expected permission_denied JSON for: hivra ${argv.join(" ")}`);
+      } else {
+        assert.match(out.read(), /DENIED.*observe/i);
+      }
+    }
+    assert.equal(readAgentPolicy({ homeDir, ignoreWakeTierCap: true }).tier, "observe", "Blocked login --tier must not overwrite agent-policy.json");
+    assert.equal(fs.existsSync(path.join(cliDir, "cli.json")), false, "Blocked login must not write cli.json");
+    assert.equal(fs.existsSync(ckMarker), false, "Blocked checkpoint --run must not execute shell");
+    assert.equal(fs.existsSync(verifyMarker), false, "Blocked verify run must not execute shell");
+    assert.equal(fs.existsSync(bundlePath), false, "Blocked doctor --bundle must not write bundle");
+    assert.equal(fs.existsSync(sessionMarker), false, "Blocked do / hook osc7501 must not invoke hivra-session");
+
+    // Audit P1-C: hivra hook capture-cloud-bg must NEVER delete arbitrary HIVRA_CAPTURE_STDIN_FILE
+    // under HIVRA_WAKE_TIER_CAP=observe (nor outside <brainStateDir>/tmp/cap-*.json in normal mode)
+    const victimFile = path.join(tmpDir, "do-not-delete.txt");
+    fs.writeFileSync(victimFile, "KEEP_ME");
+    for (const hookEnv of [
+      { ...observeEnv, HIVRA_CAPTURE_STDIN_FILE: victimFile },
+      { ...process.env, HOME: homeDir, HIVRA_CAPTURE_HOOK_SKIP: "1", HIVRA_CAPTURE_STDIN_FILE: victimFile },
+    ]) {
+      const hookOut = captureOut();
+      const hookRc = await runCli(["hook", "claude", "capture-cloud-bg"], {
+        homeDir,
+        cliDir,
+        env: hookEnv,
+        stdout: hookOut.stream,
+        stderr: captureOut().stream,
+      });
+      assert.equal(hookRc, 0);
+      assert.equal(fs.existsSync(victimFile), true, "capture-cloud-bg must never delete arbitrary HIVRA_CAPTURE_STDIN_FILE");
+    }
+
+    // Audit P2-1 & P2-3: hivra status and hivra mem list under HIVRA_WAKE_TIER_CAP=observe must not write identity.json or index.json
+    const freshObsCliDir = path.join(tmpDir, "fresh-obs-cli");
+    const freshObsMemDir = path.join(tmpDir, "fresh-obs-mem");
+    fs.mkdirSync(freshObsCliDir, { recursive: true });
+    fs.mkdirSync(path.join(freshObsMemDir, "pages"), { recursive: true });
+    saveFeatures({ "agent-mesh": true, "shared-memory": true }, freshObsCliDir);
+    const stObsOut = captureOut();
+    const stObsRc = await runCli(["status", "--json"], {
+      homeDir,
+      cliDir: freshObsCliDir,
+      env: { ...observeEnv, HIVRA_LOCAL_MEMORY_DIR: freshObsMemDir },
+      stdout: stObsOut.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(stObsRc, 0);
+    assert.equal(fs.existsSync(path.join(freshObsCliDir, "host-node", "identity.json")), false, "observe-capped status must not create identity.json");
+    assert.equal(fs.existsSync(path.join(freshObsMemDir, "index.json")), false, "observe-capped status/mem must not write index.json");
+
+    // Audit P1-B: hivra mcp MUST remain bootable under HIVRA_WAKE_TIER_CAP=observe so observe-capped wakes can use read-only MCP tools
+    const { spawnSync } = await import("node:child_process");
+    const cliBinPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "hivra.mjs");
+    const mcpInitReq = `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } } })}\n`;
+    const mcpRes = spawnSync(process.execPath, [cliBinPath, "mcp", "--state-dir", cliDir], {
+      input: mcpInitReq,
+      env: observeEnv,
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(mcpRes.status, 0, `hivra mcp under observe wake cap must not exit 1: stderr=${mcpRes.stderr} stdout=${mcpRes.stdout}`);
+    const mcpFirstLine = mcpRes.stdout.trim().split(/\r?\n/)[0];
+    assert.equal(JSON.parse(mcpFirstLine).id, 1, "hivra mcp must return valid JSON-RPC response under observe wake cap");
+
+    // Allowed read-only commands still succeed under HIVRA_WAKE_TIER_CAP=observe
+    for (const argv of [
+      ["--help"],
+      ["--version", "--json"],
+      ["features", "list", "--json"],
+      ["agents", "status", "--json"],
+      ["cli", "status", "--json"],
+      ["mem", "status", "--json"],
+      ["mem", "list", "--json"],
+      ["doctor", "--json"],
+      ["--json", "term", "help"],
+    ]) {
+      const out = captureOut();
+      const rc = await runCli(argv, { homeDir, cliDir, env: observeEnv, stdout: out.stream, stderr: captureOut().stream });
+      if (argv[0] !== "doctor") {
+        assert.equal(rc, 0, `Expected read-only command to stay allowed under observe wake cap: hivra ${argv.join(" ")}`);
+      } else {
+        assert.notEqual(JSON.parse(out.read()).code, "permission_denied", "doctor without --bundle must not be blocked");
+      }
+    }
+
+    // P2 #4: Verify `hivra --json term help` returns valid scoped JSON help (both normally and under observe cap)
+    const termHelpOut = captureOut();
+    const termHelpRc = await runCli(["--json", "term", "help"], {
+      homeDir,
+      cliDir,
+      env: { ...process.env, HOME: homeDir },
+      stdout: termHelpOut.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(termHelpRc, 0);
+    const termHelpParsed = JSON.parse(termHelpOut.read());
+    assert.equal(termHelpParsed.ok, true);
+    assert.match(termHelpParsed.help, /hivra term/);
+
+    // 2. P1 #3: Case-insensitive pre-ensureMeshDaemon observe guards in cli.mjs & hivra-mesh.mjs
+    const stoppedSock = path.join(tmpDir, "stopped-r4.sock");
+    for (const argv of [
+      ["mesh", "alias", "SET", "foo", "local:peer:1", "--socket", stoppedSock, "--json"],
+      ["mesh", "wakes", "CANCEL", "wake-1", "--socket", stoppedSock, "--json"],
+      ["mesh", "channel", "CREATE", "ops", "--socket", stoppedSock, "--json"],
+    ]) {
+      const out = captureOut();
+      const rc = await runCli(argv, { homeDir, cliDir, env: observeEnv, stdout: out.stream, stderr: captureOut().stream });
+      assert.equal(rc, 1, `Expected permission_denied for uppercase subcommand: hivra ${argv.join(" ")}`);
+      assert.equal(JSON.parse(out.read()).code, "permission_denied");
+    }
+    assert.equal(fs.existsSync(stoppedSock), false, "Uppercase observe-denied subcommands must not spawn daemon");
+
+    // Standalone hivra-mesh: uppercase alias SET / wakes CANCEL on observe host & observe wake cap, plus env.HOME default (P2 #2)
+    const observeHostEnv = { ...process.env, HOME: homeDir, HIVRA_MESH_SOCKET: stoppedSock };
+    for (const argv of [
+      ["alias", "SET", "foo", "local:peer:1", "--socket", stoppedSock, "--json"],
+      ["wakes", "CANCEL", "wake-1", "--socket", stoppedSock, "--json"],
+    ]) {
+      const out = captureOut();
+      const rc = await runMeshCli(argv, { env: observeHostEnv, stdout: out.stream, stderr: captureOut().stream });
+      assert.equal(rc, 1, `Expected standalone hivra-mesh permission_denied for: ${argv.join(" ")}`);
+      assert.equal(JSON.parse(out.read()).code, "permission_denied");
+    }
+    assert.equal(fs.existsSync(stoppedSock), false, "Standalone hivra-mesh observe denial must not spawn daemon");
+
+    // P2 #2: hivra-mesh defaults homeDir from env.HOME when --home is omitted
+    const stOut = captureOut();
+    const stRc = await runMeshCli(["status", "--json"], {
+      env: { ...process.env, HOME: homeDir },
+      stdout: stOut.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(stRc, 0);
+    assert.ok(JSON.parse(stOut.read()).data.autostart.filePath.startsWith(homeDir), "hivra-mesh status should derive homeDir from env.HOME");
+
+    // 3. P1 #2 + P2 #1: Deep nested custom skill tree under FILTER_SKILLS (>= 4 levels) + NFD accented dir name
+    if (process.platform !== "win32") {
+      const macHome = path.join(tmpDir, "mac-deep-home");
+      const desktopSecret = path.join(macHome, "Desktop", "secret-skill");
+      fs.mkdirSync(desktopSecret, { recursive: true });
+      fs.writeFileSync(path.join(desktopSecret, "SKILL.md"), "# secret\n");
+
+      // Nested 5 levels under .claude/skills (exceeds old depth < 4 limit!)
+      const deepCodexHome = path.join(macHome, ".claude", "skills", "a", "b", "c", "d");
+      const deepSkillsDir = path.join(deepCodexHome, "skills");
+      fs.mkdirSync(deepSkillsDir, { recursive: true });
+      fs.writeFileSync(path.join(deepSkillsDir, "safe.txt"), "safe");
+      fs.symlinkSync(desktopSecret, path.join(deepSkillsDir, "tcc-link"));
+
+      // NFD accented dir on disk vs NFC-normalized spec key (macOS HFS+/APFS parity)
+      const nfdDir = path.join(macHome, "cafe\u0301-cfg");
+      fs.mkdirSync(path.join(nfdDir, "skills"), { recursive: true });
+      fs.writeFileSync(path.join(nfdDir, "skills", "ok.txt"), "ok");
+      fs.symlinkSync(desktopSecret, path.join(nfdDir, "skills", "tcc-nfd"));
+
+      const deepEnv = {
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        CODEX_HOME: deepCodexHome,
+        CLAUDE_CONFIG_DIR: nfdDir,
+      };
+      const deepHits = findTccLinkedSkillEntries(macHome, { env: deepEnv });
+      assert.ok(deepHits.some((h) => h.endsWith("tcc-link")), "Must detect deep nested TCC skill symlink");
+
+      const prepDeep = prepareTccSafeWakeHome({ homeDir: macHome, platform: "darwin", env: deepEnv });
+      try {
+        assert.equal(prepDeep.shadowed, true);
+        assert.equal(
+          fs.existsSync(path.join(prepDeep.effectiveHome, ".claude", "skills", "a", "b", "c", "d", "skills", "tcc-link")),
+          false,
+          "Deep nested TCC symlink beneath FILTER_SKILLS must never leak into shadowHome",
+        );
+        assert.equal(
+          fs.existsSync(path.join(prepDeep.effectiveHome, ".claude", "skills", "a", "b", "c", "d", "skills", "safe.txt")),
+          true,
+          "Healthy sibling file alongside deep TCC symlink must remain accessible",
+        );
+        assert.equal(
+          fs.existsSync(path.join(prepDeep.effectiveHome, "cafe\u0301-cfg", "skills", "tcc-nfd")),
+          false,
+          "NFD accented dir must match NFC spec key and filter TCC symlink",
+        );
+      } finally {
+        prepDeep.cleanup();
+      }
+
+      // Audit P1-A: in-home symlink (~/claude-link -> ~/real-claude) & external symlink -> ~/real-claude must filter shadowHome/real-claude
+      const realClaudeDir = path.join(macHome, "real-claude");
+      fs.mkdirSync(path.join(realClaudeDir, "skills"), { recursive: true });
+      fs.writeFileSync(path.join(realClaudeDir, "skills", "ok.txt"), "ok");
+      fs.symlinkSync(desktopSecret, path.join(realClaudeDir, "skills", "tcc-via-link"));
+      const inHomeLink = path.join(macHome, "claude-link");
+      const extLink = path.join(tmpDir, "ext-claude-link");
+      fs.symlinkSync(realClaudeDir, inHomeLink);
+      fs.symlinkSync(realClaudeDir, extLink);
+      for (const linkPath of [inHomeLink, extLink]) {
+        const prepLink = prepareTccSafeWakeHome({
+          homeDir: macHome,
+          platform: "darwin",
+          env: { PATH: process.env.PATH || "/usr/bin:/bin", CLAUDE_CONFIG_DIR: linkPath },
+        });
+        try {
+          assert.equal(prepLink.shadowed, true);
+          assert.equal(
+            fs.existsSync(path.join(prepLink.effectiveHome, "real-claude", "skills", "tcc-via-link")),
+            false,
+            `Symlinked CLAUDE_CONFIG_DIR (${linkPath}) must filter TCC symlink under shadowHome/real-claude`,
+          );
+          assert.equal(
+            fs.existsSync(path.join(prepLink.effectiveHome, "real-claude", "skills", "ok.txt")),
+            true,
+            `Healthy sibling under shadowHome/real-claude must remain accessible (${linkPath})`,
+          );
+        } finally {
+          prepLink.cleanup();
+        }
+      }
+    }
+
+    // 4. P2 #3: candidates forwarded on resolver cloud_location_required & structured error catch on share --to / hivra_peer_share
+    writeAgentPolicy("workspace-coop", { homeDir });
+    daemon = await startMeshDaemon({
+      socketPath: sock,
+      cliDir,
+      homeDir,
+      enableCloudBridge: false,
+      enablePersistence: false,
+    });
+    daemon.store.upsertPresence(
+      { peer_id: "cloud:claude:billing", runtime: "claude-code", repo_label: "billing", state: "idle", summary: "Cloud billing" },
+      { location: "cloud" },
+    );
+    const normalEnv = { ...process.env, HOME: homeDir, HIVRA_MESH_SOCKET: sock };
+
+    for (const argv of [
+      ["mesh", "send", "billing", "hello", "--socket", sock, "--json"],
+      ["mesh", "ask", "billing", "hello", "--no-wake", "--socket", sock, "--json"],
+      ["mesh", "share", "hello-note", "--to", "billing", "--socket", sock, "--json"],
+    ]) {
+      const out = captureOut();
+      const rc = await runCli(argv, { homeDir, cliDir, env: normalEnv, stdout: out.stream, stderr: captureOut().stream });
+      assert.equal(rc, 1, `Expected structured cloud_location_required failure for: hivra ${argv.join(" ")}`);
+      const parsed = JSON.parse(out.read());
+      assert.equal(parsed.code, "cloud_location_required");
+      assert.ok(Array.isArray(parsed.candidates) && parsed.candidates.length >= 1, `Expected candidates array for: hivra ${argv.join(" ")}`);
+    }
+
+    for (const [toolName, toolArgs] of [
+      ["hivra_peer_send", { target: "billing", body: "hello", cwd: workDir, with_git: false }],
+      ["hivra_peer_ask", { target: "billing", question: "hello", wake: false, cwd: workDir, with_git: false }],
+      ["hivra_peer_share", { content: "hello-note", to_peer_id: "billing", cwd: workDir }],
+    ]) {
+      const res = await callHubTool(toolName, toolArgs, { homeDir, cliDir, env: normalEnv });
+      assert.equal(res.isError, true, `Expected structured error from ${toolName}`);
+      const parsed = JSON.parse(res.content[0].text);
+      assert.equal(parsed.code, "cloud_location_required");
+      assert.ok(Array.isArray(parsed.candidates) && parsed.candidates.length >= 1, `Expected candidates array from ${toolName}`);
+    }
+
+    for (const [toolName, toolArgs] of [
+      ["mesh_send", { target: "billing", body: "hello", cwd: workDir, with_git: false }],
+      ["mesh_ask", { target: "billing", question: "hello", wake: false, cwd: workDir, with_git: false }],
+    ]) {
+      const res = await handleMeshMcpToolCall(toolName, toolArgs, { homeDir, cliDir, env: normalEnv, socketPath: sock });
+      assert.equal(res.isError, true, `Expected structured error from ${toolName}`);
+      const parsed = JSON.parse(res.content[0].text);
+      assert.equal(parsed.code, "cloud_location_required");
+      assert.ok(Array.isArray(parsed.candidates) && parsed.candidates.length >= 1, `Expected candidates array from ${toolName}`);
+    }
+
+    // 5. P2 #5: features.mjs disable rolls back when stopMeshDaemon returns { stillRunning: true } without throwing
+    const http = await import("node:http");
+    const stubbornSock = path.join(tmpDir, "stubborn.sock");
+    stubbornServer = http.createServer((req, res) => {
+      if (req.url === "/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, pid: process.pid }));
+        return;
+      }
+      if (req.url === "/v1/shutdown") {
+        // Acknowledge shutdown without actually stopping the socket so stopMeshDaemon reports stillRunning: true
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => stubbornServer.listen(stubbornSock, resolve));
+    saveFeatures({ "agent-mesh": true }, cliDir);
+    const stubbornRes = await applyFeatureToggle("agent-mesh", false, {
+      cliDir,
+      homeDir,
+      env: normalEnv,
+      socketPath: stubbornSock,
+    });
+    assert.equal(stubbornRes.ok, false, "Disabling agent-mesh when daemon stays running must return ok: false");
+    assert.equal(stubbornRes.enabled, true, "Enabled state must reflect rollback");
+    assert.equal(loadFeatures(cliDir)["agent-mesh"], true, "features.json must roll back agent-mesh to true when stillRunning");
+  } finally {
+    if (stubbornServer) await new Promise((resolve) => stubbornServer.close(resolve));
+    if (daemon) await daemon.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

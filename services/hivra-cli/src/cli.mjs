@@ -62,6 +62,7 @@ import {
   isFeatureEnabled,
   loadCliConfig,
   loadFeatures,
+  loadHostIdentity,
   loadOrCreateHostIdentity,
   resolveCliDir,
   saveCliConfig,
@@ -585,7 +586,8 @@ export async function runCli(
       writeHelpText(scoped);
       return 0;
     }
-    return runSessionCliPassthrough(argv, { homeDir, stderr });
+    if (!checkNotWakeObserveCapped(argv[0])) return 1;
+    return runSessionCliPassthrough(argv, { homeDir, env, stderr });
   }
 
   const emitUsageError = (message, command = cmd || "parse") => {
@@ -634,9 +636,48 @@ export async function runCli(
     return 0;
   }
 
+  if (cmd && SESSION_PASSTHROUGH_COMMANDS.has(cmd) && (hasHelpBeforeDashDash || sub === "help")) {
+    const scoped = Object.prototype.hasOwnProperty.call(SCOPED_HELP, cmd) ? SCOPED_HELP[cmd] : helpText();
+    writeHelpText(scoped);
+    return 0;
+  }
+
   if (!cmd || cmd === "help" || flags.help) {
     writeHelpText(helpText());
     return 0;
+  }
+
+  // Default-deny read-only top-level command allowlist whenever HIVRA_WAKE_TIER_CAP=observe is active
+  // (mirrors mcp-server.mjs isAllowedInObserveTier so woken observe sessions cannot escalate tiers,
+  // execute arbitrary shell commands via checkpoint/verify/do, or mutate disk via mem/contract/doctor --bundle).
+  const isAllowedUnderObserveWakeCap = () => {
+    const subNorm = String(sub || "").toLowerCase();
+    if (["help", "version", "guide", "status", "mesh", "peer", "mcp"].includes(cmd)) {
+      return true;
+    }
+    if (cmd === "hook") {
+      return subNorm !== "osc7501" && subNorm !== "osc7577";
+    }
+    if (cmd === "features") {
+      return subNorm === "" || subNorm === "list" || subNorm === "status";
+    }
+    if (cmd === "agents") {
+      return subNorm === "" || subNorm === "status";
+    }
+    if (cmd === "cli") {
+      return subNorm === "" || subNorm === "status";
+    }
+    if (cmd === "mem" || cmd === "memory") {
+      return ["status", "list", "recall", "read"].includes(subNorm);
+    }
+    if (cmd === "doctor") {
+      return !flags.bundle;
+    }
+    return false;
+  };
+  if (!isAllowedUnderObserveWakeCap()) {
+    const label = sub ? `${cmd} ${sub}` : cmd;
+    if (!checkNotWakeObserveCapped(label)) return 1;
   }
 
   if (cmd === "features") {
@@ -688,15 +729,19 @@ export async function runCli(
         });
         results.push(res);
       }
-      const payload = results.length === 1 ? results[0] : { ok: true, dryRun, results };
+      const allOk = results.every((r) => r?.ok !== false);
+      const payload = results.length === 1 ? results[0] : { ok: allOk, dryRun, results };
       emit(payload, {
         json,
         stdout,
         lines: results.map(
-          (r) => `${r.enabled ? "ENABLED " : "DISABLED"} ${r.feature}${dryRun ? " (dry-run)" : ""}`,
+          (r) =>
+            r?.ok === false
+              ? `FAILED   ${r.feature}: ${r.error || "toggle failed"}`
+              : `${r.enabled ? "ENABLED " : "DISABLED"} ${r.feature}${dryRun ? " (dry-run)" : ""}`,
         ),
       });
-      return 0;
+      return allOk ? 0 : 1;
     }
 
     if (action === "reset") {
@@ -828,8 +873,10 @@ export async function runCli(
 
   if (cmd === "hook") {
     const runtime = sub || "claude";
-    if (runtime === "osc7501" || runtime === "osc7577") {
-      return runSessionCliPassthrough(argv, { homeDir, stderr });
+    const runtimeLower = String(runtime).toLowerCase();
+    if (runtimeLower === "osc7501" || runtimeLower === "osc7577") {
+      if (!checkNotWakeObserveCapped(`hook ${runtimeLower}`)) return 1;
+      return runSessionCliPassthrough(argv, { homeDir, env, stderr });
     }
     const { runHookCli } = await import("./mesh-client.mjs");
     return runHookCli(
@@ -880,6 +927,7 @@ export async function runCli(
     const agentInstall = installHivraForAgents({
       agents: requestedAgents,
       homeDir,
+      env,
       stateDir,
       tier,
       profile: mcpProfile,
@@ -894,7 +942,7 @@ export async function runCli(
       memory = { ok: true, skipped: true, disabled: true, reason: "disabled" };
     } else if (!dryRun && cfg?.token && cfg?.url) {
       try {
-        const client = new HubClient({ cliDir: stateDir, fetchImpl });
+        const client = new HubClient({ cliDir: stateDir, env, fetchImpl });
         memory = await autoEnrollSharedMemory({
           hubClient: client,
           brainStateDir: typeof flags["brain-state-dir"] === "string" ? flags["brain-state-dir"] : undefined,
@@ -902,26 +950,27 @@ export async function runCli(
           clientKind: "local_cli",
           acceptConsent: flagBool(flags["accept-memory-consent"]),
           homeDir,
+          env,
           fetchImpl,
         });
       } catch (err) {
         memory = { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     } else if (dryRun) {
-      memory = { ok: true, dryRun: true, enrolled: getSharedMemoryLocalStatus({ cliDir: stateDir, homeDir }).enrolled };
+      memory = { ok: true, dryRun: true, enrolled: getSharedMemoryLocalStatus({ cliDir: stateDir, homeDir, env }).enrolled };
     }
 
-    const meshSocket = typeof flags.socket === "string" ? flags.socket : resolveMeshSocketPath({ homeDir });
+    const meshSocket = typeof flags.socket === "string" ? flags.socket : resolveMeshSocketPath({ homeDir, env });
     const mesh = !enableMesh
       ? { disabled: true, socketPath: meshSocket, started: false }
       : dryRun
         ? { dryRun: true, socketPath: meshSocket, healthy: await isMeshDaemonHealthy({ socketPath: meshSocket }) }
-        : await ensureMeshDaemon({ socketPath: meshSocket, cliDir: stateDir, homeDir });
+        : await ensureMeshDaemon({ socketPath: meshSocket, cliDir: stateDir, homeDir, env });
 
     let autostart = { enabled: false, skipped: true };
     if (enableMesh && !dryRun && !flags["no-autostart"]) {
       try {
-        const skipSystemCtl = Boolean(process.env.CI || process.env.HIVRA_SKIP_AUTOSTART || path.resolve(homeDir) !== path.resolve(os.homedir()));
+        const skipSystemCtl = Boolean(env?.CI || env?.HIVRA_SKIP_AUTOSTART || path.resolve(homeDir) !== path.resolve(os.homedir()));
         autostart = enableMeshAutostart({ homeDir, skipSystemCtl });
       } catch (err) {
         autostart = { enabled: false, error: err instanceof Error ? err.message : String(err) };
@@ -967,7 +1016,7 @@ export async function runCli(
         cliDir: stateDir,
         cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
         homeDir,
-        env: process.env,
+        env,
         fetchImpl,
       });
     } catch (err) {
@@ -1002,7 +1051,7 @@ export async function runCli(
         cliDir: stateDir,
         cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
         homeDir,
-        env: process.env,
+        env,
         fetchImpl,
       });
     } catch (err) {
@@ -1356,16 +1405,16 @@ export async function runCli(
         return "mesh inbox --ack";
       }
       if (peerSub === "alias" || peerSub === "aliases") {
-        const aliasAction = positionals[2] || "ls";
+        const aliasAction = String(positionals[2] || "ls").toLowerCase();
         if (aliasAction === "set") return "mesh alias set";
         if (aliasAction === "rm" || aliasAction === "remove" || aliasAction === "delete") return "mesh alias rm";
       }
       if (peerSub === "wakes" || peerSub === "wake") {
-        const wAction = positionals[2] || "ls";
+        const wAction = String(positionals[2] || "ls").toLowerCase();
         if (wAction === "cancel" || wAction === "pause" || wAction === "resume") return `mesh wakes ${wAction}`;
       }
       if (peerSub === "channel" || peerSub === "channels") {
-        const cAction = positionals[2] || "ls";
+        const cAction = String(positionals[2] || "ls").toLowerCase();
         if (["create", "join", "leave", "post", "send"].includes(cAction)) return `mesh channel ${cAction}`;
       }
       return null;
@@ -1494,6 +1543,7 @@ export async function runCli(
         socketPath,
         homeDir,
         cliDir: stateDir,
+        env,
         cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
         location,
         autoRegister: false,
@@ -1551,7 +1601,15 @@ export async function runCli(
         const msg = resolved.error || `No thread matched "${rawTarget}".`;
         const hint = resolved.recovery_hint || "Run: hivra mesh ls";
         emit(
-          { ok: false, code: resolved.code || "peer_not_found", error: msg, recovery_hint: hint },
+          {
+            ok: false,
+            code: resolved.code || "peer_not_found",
+            error: msg,
+            ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+              ? { candidates: resolved.candidates || [] }
+              : {}),
+            recovery_hint: hint,
+          },
           { json, stdout, lines: [msg, hint] },
         );
         return 1;
@@ -1641,7 +1699,15 @@ export async function runCli(
         const msg = resolved.error || `No active or resumable thread matched "${rawTarget}".`;
         const hint = resolved.recovery_hint || "Run: hivra mesh ls";
         emit(
-          { ok: false, code: resolved.code || "peer_not_found", error: msg, recovery_hint: hint },
+          {
+            ok: false,
+            code: resolved.code || "peer_not_found",
+            error: msg,
+            ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+              ? { candidates: resolved.candidates || [] }
+              : {}),
+            recovery_hint: hint,
+          },
           { json, stdout, lines: [msg, hint] },
         );
         return 1;
@@ -1909,23 +1975,35 @@ export async function runCli(
       );
       if (typeof flags.to === "string" && flags.to.trim()) {
         const art = shared.artifact;
-        const sent = await sendPeerMessage(
-          {
-            fromPeerId,
-            toPeerId: flags.to.trim(),
-            ...(location ? { location } : {}),
-            body:
-              typeof flags.message === "string" && flags.message.trim()
-                ? flags.message.trim()
-                : `Shared ${art.kind} "${art.name}" (${art.size_bytes} bytes). Fetch via: hivra peer fetch ${art.artifact_id}`,
-            threadId: typeof flags.thread === "string" ? flags.thread : undefined,
-            artifacts: [{ type: "artifact", value: art.artifact_id, label: art.name }],
-            withGit: false,
-            ping: flags["no-ping"] ? false : true,
-            cwd: cwdResolved,
-          },
-          { socketPath, fetchImpl },
-        );
+        let sent;
+        try {
+          sent = await sendPeerMessage(
+            {
+              fromPeerId,
+              toPeerId: flags.to.trim(),
+              ...(location ? { location } : {}),
+              body:
+                typeof flags.message === "string" && flags.message.trim()
+                  ? flags.message.trim()
+                  : `Shared ${art.kind} "${art.name}" (${art.size_bytes} bytes). Fetch via: hivra peer fetch ${art.artifact_id}`,
+              threadId: typeof flags.thread === "string" ? flags.thread : undefined,
+              artifacts: [{ type: "artifact", value: art.artifact_id, label: art.name }],
+              withGit: false,
+              ping: flags["no-ping"] ? false : true,
+              cwd: cwdResolved,
+            },
+            { socketPath, fetchImpl },
+          );
+        } catch (err) {
+          if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+            emit(
+              { ok: false, code: err.code, error: err.message, candidates: err.candidates || [], artifact: art },
+              { json, stdout, lines: err.message.split("\n") },
+            );
+            return 1;
+          }
+          throw err;
+        }
         emit(
           {
             ok: true,
@@ -2274,7 +2352,7 @@ export async function runCli(
     }
 
     if (peerSub === "wakes" || peerSub === "wake") {
-      const action = positionals[2] || "ls";
+      const action = String(positionals[2] || "ls").toLowerCase();
       if (action === "ls" || action === "list") {
         const res = await listPeerWakes({
           peerId: typeof flags.peer === "string" ? flags.peer : undefined,
@@ -2336,7 +2414,7 @@ export async function runCli(
     }
 
     if (peerSub === "channel" || peerSub === "channels") {
-      const action = positionals[2] || "ls";
+      const action = String(positionals[2] || "ls").toLowerCase();
       if (action === "ls" || action === "list") {
         const res = await listMeshChannels({ socketPath });
         const channels = res.channels || [];
@@ -2452,6 +2530,7 @@ export async function runCli(
         limit: flags.limit !== undefined ? Number(flags.limit) : 20,
         includeEphemeral,
         homeDir,
+        env,
       });
       saveMeshLsSnapshot(sessions, { cliDir: stateDir, homeDir, env });
       emit(
@@ -2586,7 +2665,7 @@ export async function runCli(
     if (flags["no-agents"]) return null;
     try {
       const tier = typeof flags.tier === "string" && flags.tier.trim() ? flags.tier.trim() : undefined;
-      return installHivraForAgents({ homeDir, stateDir, tier, installHooks: true });
+      return installHivraForAgents({ homeDir, env, stateDir, tier, installHooks: true });
     } catch {
       return null;
     }
@@ -2669,22 +2748,22 @@ export async function runCli(
   if (cmd === "guide") {
     const cfg = loadCliConfig(stateDir);
     const policy = readAgentPolicy({ homeDir, env });
-    const agents = detectCodingAgents({ homeDir });
-    const memStatus = getSharedMemoryLocalStatus({ cliDir: stateDir, homeDir, env: process.env });
+    const agents = detectCodingAgents({ homeDir, env });
+    const memStatus = getSharedMemoryLocalStatus({ cliDir: stateDir, homeDir, env });
     const activeCheckpoint = inspectActiveRepoCheckpoint({
       cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
       homeDir,
-      env: process.env,
+      env,
     });
-    const daemonInstalled = Boolean(findCompanionBinary("hivra-sessiond", { homeDir }));
-    const daemonHealth = await checkSessionDaemonHealth({ homeDir });
+    const daemonInstalled = Boolean(findCompanionBinary("hivra-sessiond", { homeDir, env }));
+    const daemonHealth = await checkSessionDaemonHealth({ homeDir, env });
     let sessions = [];
     let inbox = [];
     if (daemonHealth.running) {
       try {
         const [sRes, iRes] = await Promise.all([
-          callSessionApi("session.list", {}, { homeDir, autoStart: false }),
-          callSessionApi("inbox.list", {}, { homeDir, autoStart: false }),
+          callSessionApi("session.list", {}, { homeDir, env, autoStart: false }),
+          callSessionApi("inbox.list", {}, { homeDir, env, autoStart: false }),
         ]);
         sessions = Array.isArray(sRes?.sessions) ? sRes.sessions : [];
         inbox = Array.isArray(iRes?.items) ? iRes.items : [];
@@ -2724,7 +2803,7 @@ export async function runCli(
       qa: {
         cookieProfileCount: listQaCookieProfiles({ homeDir }).length,
       },
-      browser: getBrowserSuperpowerStatus({ env: process.env }),
+      browser: getBrowserSuperpowerStatus({ env }),
       routing: {
         preferHivraFor: [
           ...(memStatus.effectiveMemoryMode === "primary" ? ["shared-memory"] : []),
@@ -2912,7 +2991,11 @@ export async function runCli(
   }
 
   if (cmd === "status") {
-    const identity = loadOrCreateHostIdentity({ cliDir: stateDir });
+    const statusPolicy = readAgentPolicy({ homeDir, env });
+    const identity =
+      statusPolicy?.wakeTierCap === "observe"
+        ? loadHostIdentity({ cliDir: stateDir }) || { nodeId: "uninitialized", name: os.hostname(), pairedHubUrl: null }
+        : loadOrCreateHostIdentity({ cliDir: stateDir });
     const client = new HubClient({ cliDir: stateDir, env, fetchImpl });
     let health = null;
     if (client.url) {
@@ -2927,8 +3010,9 @@ export async function runCli(
       brainStateDir: typeof flags["brain-state-dir"] === "string" ? flags["brain-state-dir"] : undefined,
       cliDir: stateDir,
       homeDir,
+      env,
     });
-    const meshSocket = typeof flags.socket === "string" ? flags.socket : resolveMeshSocketPath({ homeDir });
+    const meshSocket = typeof flags.socket === "string" ? flags.socket : resolveMeshSocketPath({ homeDir, env });
     const meshRunning = await isMeshDaemonHealthy({ socketPath: meshSocket, timeoutMs: 120 }).catch(() => false);
     const meshPeers = meshRunning ? await listPeers({ socketPath: meshSocket, timeoutMs: 180 }).catch(() => []) : [];
     const meshGrouped = partitionPeersByLocation(meshPeers);
@@ -3609,7 +3693,7 @@ export async function runCli(
   }
 
   if (cmd === "doctor") {
-    const report = await runDoctor({ cliDir: stateDir, homeDir, fetchImpl });
+    const report = await runDoctor({ cliDir: stateDir, homeDir, env, fetchImpl });
     if (flags.bundle) {
       const bundlePath = typeof flags.bundle === "string" ? flags.bundle : undefined;
       const bundle = writeDoctorSupportBundle(report, { outputPath: bundlePath, cliDir: stateDir, homeDir });
@@ -5032,7 +5116,7 @@ export async function runCli(
   }
 
   if (cmd === "mcp") {
-    startMcpStdio({ cliDir: stateDir, homeDir, fetchImpl });
+    startMcpStdio({ cliDir: stateDir, homeDir, env, fetchImpl });
     return 0;
   }
 

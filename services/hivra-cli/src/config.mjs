@@ -95,6 +95,10 @@ function readHostIdentity(filePath) {
   return identity;
 }
 
+export function loadHostIdentity({ cliDir } = {}) {
+  return readHostIdentity(hostIdentityPath(cliDir));
+}
+
 export function loadOrCreateHostIdentity({ cliDir, name } = {}) {
   const filePath = hostIdentityPath(cliDir);
   const existing = readHostIdentity(filePath);

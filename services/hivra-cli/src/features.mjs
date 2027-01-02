@@ -167,6 +167,23 @@ export async function applyFeatureToggle(
         }
         throw err;
       }
+      if (effect?.stillRunning) {
+        try {
+          saveFeatures({ [featureId]: previous }, effectiveCliDir);
+        } catch {
+          // Best-effort rollback when daemon stays running.
+        }
+        return {
+          ok: false,
+          feature: featureId,
+          previous,
+          enabled: previous,
+          dryRun,
+          filePath: saved?.filePath || featuresFilePath(effectiveCliDir),
+          error: "Local mesh daemon is still running; feature state was rolled back.",
+          effect,
+        };
+      }
     }
   } else if (featureId === "shared-memory") {
     if (!nextEnabled) {

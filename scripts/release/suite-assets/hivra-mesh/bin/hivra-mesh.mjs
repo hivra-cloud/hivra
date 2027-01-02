@@ -307,13 +307,15 @@ export async function runMeshCli(
   }
 
   try {
-    const homeDir = flags.home !== undefined ? path.resolve(String(flags.home)) : os.homedir();
-    const cliDir =
-      flags["cli-dir"] !== undefined
-        ? path.resolve(String(flags["cli-dir"]))
-        : flags["state-dir"] !== undefined
-          ? path.resolve(String(flags["state-dir"]))
-          : undefined;
+    const envHome =
+      process.platform === "win32"
+        ? (typeof env?.USERPROFILE === "string" && env.USERPROFILE.trim()) || (typeof env?.HOME === "string" && env.HOME.trim()) || ""
+        : (typeof env?.HOME === "string" && env.HOME.trim()) || "";
+    const rawHomeFlag = flags.home !== undefined ? String(flags.home).trim() : "";
+    const homeDir = rawHomeFlag ? path.resolve(rawHomeFlag) : envHome ? path.resolve(envHome) : os.homedir();
+    const rawCliDirFlag = flags["cli-dir"] !== undefined ? String(flags["cli-dir"]).trim() : "";
+    const rawStateDirFlag = flags["state-dir"] !== undefined ? String(flags["state-dir"]).trim() : "";
+    const cliDir = rawCliDirFlag ? path.resolve(rawCliDirFlag) : rawStateDirFlag ? path.resolve(rawStateDirFlag) : undefined;
     const effectiveCliDir = resolveEffectiveCliDir({ cliDir, homeDir, env });
     const ensureMeshFeatureEnabled = (commandName) => {
       if (isFeatureEnabled("agent-mesh", effectiveCliDir)) return true;
@@ -629,12 +631,12 @@ export async function runMeshCli(
       if (["checkin", "send", "ask", "reply"].includes(cmd)) return cmd;
       if (cmd === "inbox" && !flags.peek && Boolean(flags.ack || flags["mark-read"])) return "inbox --ack";
       if (cmd === "alias") {
-        const sub = positionals[1] || "ls";
+        const sub = String(positionals[1] || "ls").toLowerCase();
         if (sub === "set") return "alias set";
         if (sub === "rm" || sub === "remove" || sub === "delete") return "alias rm";
       }
       if (cmd === "wakes") {
-        const sub = positionals[1] || "ls";
+        const sub = String(positionals[1] || "ls").toLowerCase();
         if (sub === "cancel" || sub === "pause" || sub === "resume") return `wakes ${sub}`;
       }
       return null;
@@ -754,6 +756,9 @@ export async function runMeshCli(
       ) {
         writeErr(stdout, stderr, json, "send", resolved.error || `No thread matched "${rawTarget}".`, {
           code: resolved.code || "peer_not_found",
+          ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+            ? { candidates: resolved.candidates || [] }
+            : {}),
           recovery_hint: resolved.recovery_hint || "Run: hivra-mesh ls",
         });
         return 1;
@@ -834,6 +839,9 @@ export async function runMeshCli(
       if (resolved.status !== "matched" || !resolved.peer) {
         writeErr(stdout, stderr, json, "ask", resolved.error || `No thread matched "${rawTarget}".`, {
           code: resolved.code || "peer_not_found",
+          ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+            ? { candidates: resolved.candidates || [] }
+            : {}),
           recovery_hint: resolved.recovery_hint || "Run: hivra-mesh ls",
         });
         return 1;
@@ -1058,7 +1066,7 @@ export async function runMeshCli(
       if (positionals.length > 2) {
         throw new Error(`Unexpected extra argument(s): ${positionals.slice(2).join(" ")}.`);
       }
-      const sub = positionals[1] || "status";
+      const sub = String(positionals[1] || "status").toLowerCase();
       const platform = flags.platform !== undefined ? String(flags.platform).trim().toLowerCase() : process.platform;
       if (!VALID_PLATFORMS.has(platform)) {
         throw new Error(`Invalid --platform "${platform}". Expected linux, darwin, or win32.`);

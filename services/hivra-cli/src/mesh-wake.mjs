@@ -374,7 +374,7 @@ const TCC_FILTERED_SKILL_TREES = {
 };
 
 function normalizePathForCompare(p) {
-  return path.resolve(p).normalize("NFC").toLowerCase();
+  return stripMacPrivate(path.resolve(p)).normalize("NFC").toLowerCase();
 }
 
 function stripMacPrivate(p) {
@@ -656,10 +656,14 @@ function scanDirForTccHits(dir, homeDir, hits, depth = 0, maxDepth = 4) {
   }
 }
 
+function normalizeShadowKey(name) {
+  return String(name || "").normalize("NFC").toLowerCase();
+}
+
 function cloneShadowTreeSpec(spec) {
   const out = Object.create(null);
   for (const [k, v] of Object.entries(spec)) {
-    out[k.toLowerCase()] = v && typeof v === "object" ? cloneShadowTreeSpec(v) : v;
+    out[normalizeShadowKey(k)] = v && typeof v === "object" ? cloneShadowTreeSpec(v) : v;
   }
   return out;
 }
@@ -669,7 +673,7 @@ function insertShadowFilterLeaf(rootSpec, segments) {
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i];
     if (!seg || seg === "." || seg === "..") return;
-    const key = seg.toLowerCase();
+    const key = normalizeShadowKey(seg);
     if (cur[key] === "FILTER_SKILLS") {
       // Never downgrade an existing recursive FILTER_SKILLS leaf into a narrower sub-object.
       return;
@@ -686,9 +690,9 @@ function insertShadowFilterLeaf(rootSpec, segments) {
 }
 
 function collectCustomInHomeSkillTrees(homeDir, env) {
-  const extraScanDirs = [];
+  const extraScanTargets = [];
   const extraSpecPaths = [];
-  if (!homeDir || !env) return { extraScanDirs, extraSpecPaths };
+  if (!homeDir || !env) return { extraScanTargets, extraSpecPaths };
   const customConfigs = [
     [env.CLAUDE_CONFIG_DIR, [["skills"], ["commands"]]],
     [env.CODEX_HOME, [["skills"]]],
@@ -701,13 +705,18 @@ function collectCustomInHomeSkillTrees(homeDir, env) {
     const rel = relativeSubpathIfInside(trimmed, homeDir);
     if (rel === null) continue;
     const relParts = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+    const homeJoined = path.join(homeDir, ...relParts);
+    const scanBase = fs.existsSync(homeJoined) ? homeJoined : trimmed;
     for (const sub of subdirs) {
       const fullSegments = [...relParts, ...sub];
-      extraScanDirs.push(path.join(homeDir, ...fullSegments));
+      extraScanTargets.push({
+        scanDir: path.join(scanBase, ...sub),
+        homeDirPath: path.join(homeDir, ...fullSegments),
+      });
       extraSpecPaths.push(fullSegments);
     }
   }
-  return { extraScanDirs, extraSpecPaths };
+  return { extraScanTargets, extraSpecPaths };
 }
 
 /**
@@ -718,8 +727,8 @@ function collectCustomInHomeSkillTrees(homeDir, env) {
 export function findTccLinkedSkillEntries(homeDir = os.homedir(), { env = process.env } = {}) {
   if (!homeDir || !fs.existsSync(homeDir)) return [];
   const hits = [];
-  const { extraScanDirs } = collectCustomInHomeSkillTrees(homeDir, env);
-  const scanDirs = [...new Set([
+  const { extraScanTargets } = collectCustomInHomeSkillTrees(homeDir, env);
+  const defaultScanDirs = [
     path.join(homeDir, ".claude", "skills"),
     path.join(homeDir, ".claude", "commands"),
     path.join(homeDir, ".agents", "skills"),
@@ -728,10 +737,29 @@ export function findTccLinkedSkillEntries(homeDir = os.homedir(), { env = proces
     path.join(homeDir, ".gemini", "config", "skills"),
     path.join(homeDir, ".gemini", "antigravity", "skills"),
     path.join(homeDir, ".cursor", "skills"),
-    ...extraScanDirs,
-  ])];
-  for (const dir of scanDirs) {
+  ];
+  const seenScanDirs = new Set();
+  for (const dir of defaultScanDirs) {
+    const key = normalizePathForCompare(dir);
+    if (seenScanDirs.has(key)) continue;
+    seenScanDirs.add(key);
     scanDirForTccHits(dir, homeDir, hits, 0, 4);
+  }
+  for (const { scanDir, homeDirPath } of extraScanTargets) {
+    const key = normalizePathForCompare(scanDir);
+    if (seenScanDirs.has(key)) continue;
+    seenScanDirs.add(key);
+    const localHits = [];
+    scanDirForTccHits(scanDir, homeDir, localHits, 0, 4);
+    const rebaseNeeded = normalizePathForCompare(scanDir) !== normalizePathForCompare(homeDirPath);
+    for (const h of localHits) {
+      if (rebaseNeeded) {
+        const relTail = relativeSubpathForPair(path.resolve(h), path.resolve(scanDir));
+        hits.push(relTail !== null ? (relTail ? path.join(homeDirPath, relTail) : homeDirPath) : h);
+      } else {
+        hits.push(h);
+      }
+    }
   }
   return hits;
 }
@@ -788,6 +816,7 @@ export function prepareTccSafeWakeHome({
       // Ignore chmod errors.
     }
 
+    const MAX_MIRROR_SKILLS_DEPTH = 32;
     const mirrorSkillsDir = (srcDir, destDir, depth = 0) => {
       fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
       if (resolvesToMacOsTccPath(srcDir, homeDir) || isExactHit(srcDir)) {
@@ -807,8 +836,13 @@ export function prepareTccSafeWakeHome({
           skippedPaths.push(src);
           continue;
         }
-        if (depth < 4 && subtreeHasHit(src) && isAccessibleDirectory(src)) {
-          mirrorSkillsDir(src, dst, depth + 1);
+        if (subtreeHasHit(src)) {
+          if (depth < MAX_MIRROR_SKILLS_DEPTH && isAccessibleDirectory(src)) {
+            mirrorSkillsDir(src, dst, depth + 1);
+          } else {
+            // Fail closed: never symlink an unfiltered subtree that contains a known TCC/inaccessible hit.
+            skippedPaths.push(src);
+          }
           continue;
         }
         try {
@@ -834,15 +868,18 @@ export function prepareTccSafeWakeHome({
           skippedPaths.push(src);
           continue;
         }
-        const rule = Object.hasOwn(spec, ent.name)
-          ? spec[ent.name]
-          : Object.hasOwn(spec, ent.name.toLowerCase())
-            ? spec[ent.name.toLowerCase()]
-            : undefined;
-        if (rule === "FILTER_SKILLS" && subtreeHasHit(src) && isAccessibleDirectory(src)) {
-          mirrorSkillsDir(src, dst, 0);
-        } else if (rule && typeof rule === "object" && subtreeHasHit(src) && isAccessibleDirectory(src)) {
-          shadowTree(src, dst, rule);
+        const normalizedKey = normalizeShadowKey(ent.name);
+        const rule = Object.hasOwn(spec, normalizedKey) ? spec[normalizedKey] : undefined;
+        if (subtreeHasHit(src)) {
+          if (rule === "FILTER_SKILLS" && isAccessibleDirectory(src)) {
+            mirrorSkillsDir(src, dst, 0);
+          } else if (rule && typeof rule === "object" && isAccessibleDirectory(src)) {
+            shadowTree(src, dst, rule);
+          } else if (isAccessibleDirectory(src)) {
+            mirrorSkillsDir(src, dst, 0);
+          } else {
+            skippedPaths.push(src);
+          }
         } else {
           try {
             fs.symlinkSync(src, dst);

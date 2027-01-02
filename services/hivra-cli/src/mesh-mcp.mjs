@@ -295,6 +295,9 @@ export async function handleMeshMcpToolCall(
           ok: false,
           code: resolved.code || "peer_not_found",
           error: resolved.error || `Target "${rawTarget}" not found.`,
+          ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+            ? { candidates: resolved.candidates || [] }
+            : {}),
           recovery_hint: resolved.recovery_hint || "Run: hivra mesh ls",
         },
         true,
@@ -376,6 +379,9 @@ export async function handleMeshMcpToolCall(
           ok: false,
           code: resolved.code || "peer_not_found",
           error: resolved.error || `Target "${rawTarget}" not found.`,
+          ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+            ? { candidates: resolved.candidates || [] }
+            : {}),
           recovery_hint: resolved.recovery_hint || "Run: hivra mesh ls",
         },
         true,

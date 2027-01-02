@@ -2818,6 +2818,9 @@ export async function callHubTool(
                 ok: false,
                 code: resolved.code || "peer_not_found",
                 error: resolved.error || `No thread matched "${rawTarget}".`,
+                ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+                  ? { candidates: resolved.candidates || [] }
+                  : {}),
                 recovery_hint: resolved.recovery_hint || "Run: hivra mesh ls",
               },
               true,
@@ -2887,6 +2890,9 @@ export async function callHubTool(
                 ok: false,
                 code: resolved.code || "peer_not_found",
                 error: resolved.error || `Peer "${rawTarget}" not found.`,
+                ...(resolved.code === "cloud_location_required" || (resolved.candidates?.length || 0) > 0
+                  ? { candidates: resolved.candidates || [] }
+                  : {}),
                 recovery_hint: resolved.recovery_hint || "Run: hivra mesh ls",
               },
               true,
@@ -3190,23 +3196,33 @@ export async function callHubTool(
         );
         if (typeof args?.to_peer_id === "string" && args.to_peer_id.trim()) {
           const art = shared.artifact;
-          const sent = await sendPeerMessage(
-            {
-              fromPeerId,
-              toPeerId: args.to_peer_id.trim(),
-              body:
-                typeof args?.message === "string" && args.message.trim()
-                  ? args.message.trim()
-                  : `Shared ${art.kind} "${art.name}" (${art.size_bytes} bytes). Fetch via hivra_peer_fetch_artifact(artifact_id="${art.artifact_id}").`,
-              threadId: typeof args?.thread_id === "string" ? args.thread_id : undefined,
-              artifacts: [{ type: "artifact", value: art.artifact_id, label: art.name }],
-              withGit: false,
-              ping: args?.no_ping !== true,
-              cwd: cwdResolved,
-            },
-            { socketPath, env },
-          );
-          return toolResult({ ok: true, artifact: art, delivery: sent });
+          try {
+            const sent = await sendPeerMessage(
+              {
+                fromPeerId,
+                toPeerId: args.to_peer_id.trim(),
+                body:
+                  typeof args?.message === "string" && args.message.trim()
+                    ? args.message.trim()
+                    : `Shared ${art.kind} "${art.name}" (${art.size_bytes} bytes). Fetch via hivra_peer_fetch_artifact(artifact_id="${art.artifact_id}").`,
+                threadId: typeof args?.thread_id === "string" ? args.thread_id : undefined,
+                artifacts: [{ type: "artifact", value: art.artifact_id, label: art.name }],
+                withGit: false,
+                ping: args?.no_ping !== true,
+                cwd: cwdResolved,
+              },
+              { socketPath, env },
+            );
+            return toolResult({ ok: true, artifact: art, delivery: sent });
+          } catch (err) {
+            if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+              return toolResult(
+                { ok: false, code: err.code, error: err.message, candidates: err.candidates || [], artifact: art },
+                true,
+              );
+            }
+            throw err;
+          }
         }
         return toolResult(shared);
       }

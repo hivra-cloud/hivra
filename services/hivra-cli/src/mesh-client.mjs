@@ -2283,6 +2283,24 @@ function spawnDetachedHookHelper(args, { env = process.env, extraEnv = {} } = {}
   }
 }
 
+function resolveSafeCaptureStdinFile(rawPath, { brainStateDir, localMemoryDir, cliDir, homeDir, env }) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const resolved = path.resolve(rawPath.trim());
+  if (!/^cap-\d+-[0-9a-f]+\.json$/i.test(path.basename(resolved))) return null;
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const memStatus = getSharedMemoryLocalStatus({ brainStateDir, localMemoryDir, cliDir, homeDir, env });
+    const expectedTmpDir = path.join(memStatus.stateDir, "tmp");
+    const realTmp = fs.realpathSync(expectedTmpDir);
+    const realParent = fs.realpathSync(path.dirname(resolved));
+    if (realParent !== realTmp) return null;
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
 export async function runAgentHook({
   runtime = "claude",
   event = "working",
@@ -2297,30 +2315,38 @@ export async function runAgentHook({
   fetchImpl = globalThis.fetch,
   fastHookMode = false,
 } = {}) {
+  const hookPolicy = readAgentPolicy({ homeDir, env });
+  if (hookPolicy?.wakeTierCap === "observe") {
+    return { emitted: false, skipped: "observe_wake_cap", additionalContext: null };
+  }
+  const effectiveCliDir = resolveEffectiveCliDir({ cliDir, homeDir, env });
+  const resolvedLocalMemDir =
+    localMemoryDir ||
+    (brainStateDir && !env?.HIVRA_LOCAL_MEMORY_DIR ? path.join(brainStateDir, "local-memory") : undefined);
   const cleanupBgCaptureFile = () => {
     if (event === "capture-cloud-bg" && env?.HIVRA_CAPTURE_STDIN_FILE) {
-      try { fs.rmSync(env.HIVRA_CAPTURE_STDIN_FILE, { force: true }); } catch {}
+      const safeFile = resolveSafeCaptureStdinFile(env.HIVRA_CAPTURE_STDIN_FILE, {
+        brainStateDir,
+        localMemoryDir: resolvedLocalMemDir,
+        cliDir: effectiveCliDir,
+        homeDir,
+        env,
+      });
+      if (safeFile) {
+        try { fs.rmSync(safeFile, { force: true }); } catch {}
+      }
     }
   };
   if (env?.HIVRA_CAPTURE_HOOK_SKIP === "1") {
     cleanupBgCaptureFile();
     return { emitted: false, additionalContext: null };
   }
-  const hookPolicy = readAgentPolicy({ homeDir, env });
-  if (hookPolicy?.wakeTierCap === "observe") {
-    cleanupBgCaptureFile();
-    return { emitted: false, skipped: "observe_wake_cap", additionalContext: null };
-  }
   const isObserveHost = Boolean(hookPolicy?.exists && hookPolicy.tier === "observe");
-  const effectiveCliDir = resolveEffectiveCliDir({ cliDir, homeDir, env });
   const features = loadFeatures(effectiveCliDir);
   if (!features["agent-hooks"]) {
     cleanupBgCaptureFile();
     return { emitted: false, disabled: "agent-hooks", additionalContext: null };
   }
-  const resolvedLocalMemDir =
-    localMemoryDir ||
-    (brainStateDir && !env?.HIVRA_LOCAL_MEMORY_DIR ? path.join(brainStateDir, "local-memory") : undefined);
 
   const rawRt = String(runtime || "custom").toLowerCase();
   const normalizedRuntime = rawRt === "claude" ? "claude-code" : rawRt === "gemini" ? "gemini-cli" : rawRt;
@@ -2360,15 +2386,21 @@ export async function runAgentHook({
   const wakeEnabled = Boolean(features["peer-wake"]);
 
   if (event === "capture-cloud-bg") {
-    const stdinFile = env?.HIVRA_CAPTURE_STDIN_FILE || "";
+    const safeStdinFile = resolveSafeCaptureStdinFile(env?.HIVRA_CAPTURE_STDIN_FILE || "", {
+      brainStateDir,
+      localMemoryDir: resolvedLocalMemDir,
+      cliDir: effectiveCliDir,
+      homeDir,
+      env,
+    });
     let rawBg = env?.HIVRA_CAPTURE_STDIN || "";
-    if (!rawBg && stdinFile && fs.existsSync(stdinFile)) {
+    if (!rawBg && safeStdinFile) {
       try {
-        rawBg = fs.readFileSync(stdinFile, "utf8");
+        rawBg = fs.readFileSync(safeStdinFile, "utf8");
       } catch {
         rawBg = "";
       } finally {
-        try { fs.rmSync(stdinFile, { force: true }); } catch {}
+        try { fs.rmSync(safeStdinFile, { force: true }); } catch {}
       }
     }
     if (!rawBg) return { emitted: false };
