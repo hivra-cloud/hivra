@@ -2,7 +2,7 @@
 
 import { render, screen, within } from "@testing-library/react";
 import "@testing-library/jest-dom";
-import SandboxesPage from "../page";
+import SandboxesPage, { metadata } from "../page";
 import { paidKvmSleepAvailable } from "@/lib/hivra/paid-kvm-sleep-availability";
 
 jest.mock("@/lib/hivra/paid-kvm-sleep-availability", () => ({ paidKvmSleepAvailable: jest.fn(async () => false) }));
@@ -32,15 +32,17 @@ it.each([
   jest.replaceProperty(process, "env", { NODE_ENV: "test", ...env });
   render(await SandboxesPage());
   expect(screen.getByRole("region", { name: "Run a sandbox on your server" })).toHaveTextContent("Connect a compatible Linux server and choose Linux Sandbox in Launch.");
-  expect(screen.getByRole("main")).not.toHaveTextContent(/Light computer|storage limit|nap and then hibernate/i);
+  expect(screen.getByRole("main")).not.toHaveTextContent(/Light computer|gVisor|storage limit|nap and then hibernate/i);
 });
 
-it("advertises managed Light only with configured public launch and storage admission", async () => {
+it("advertises managed cloud sandboxes only with configured public launch and storage admission", async () => {
   jest.replaceProperty(process, "env", { NODE_ENV: "test", ...managedSettings });
   render(await SandboxesPage());
   const access = screen.getByRole("region", { name: "Two ways to run a sandbox" });
   expect(access).toHaveTextContent("Connect a compatible Linux server and choose Linux Sandbox in Launch.");
-  expect(access).toHaveTextContent("On a paid plan, pick Linux Sandbox in Launch for a Light computer that Hivra manages for you.");
+  expect(access).toHaveTextContent("On a paid plan, pick Linux Sandbox in Launch for a managed cloud sandbox that Hivra runs for you.");
+  expect(screen.getByRole("main")).not.toHaveTextContent(/Light computer|gVisor/i);
+  expect(String(metadata.description ?? "")).not.toMatch(/gVisor|Light computer/i);
   expect(screen.getByRole("link", { name: "Open Launch" })).toHaveAttribute("href", "/dashboard/launch?kind=computer");
 });
 

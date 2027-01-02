@@ -124,7 +124,10 @@ describe("setup.md", () => {
     const md = buildSetupMarkdown({ origin: ORIGIN, handshake: false });
     expect(md).toContain(setupPrompt(ORIGIN));
     expect(md).toContain(`${ORIGIN}/dashboard/launch?agent=claude-code&inference=venice&ref=agent-setup`);
+    expect(md).toContain(`${ORIGIN}/hivra.txt`);
+    expect(md).toContain(`${ORIGIN}/.well-known/mcp/server-card.json`);
     expect(md).not.toContain("hivra.cloud");
+    expect(md).not.toMatch(/a few minutes/i);
   });
 
   it("teaches only the Launch link while the handshake is off", () => {

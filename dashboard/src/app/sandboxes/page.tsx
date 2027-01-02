@@ -13,7 +13,7 @@ import local from "../features/features.module.css";
 export const dynamic = "force-dynamic";
 
 const title = "Linux Sandboxes | Hivra";
-const description = "Compare a lightweight gVisor sandbox with a full Ubuntu virtual machine. See what stays on disk and how sleep and wake work.";
+const description = "Compare a lightweight application-kernel Linux cloud sandbox with a full Ubuntu virtual machine. See what stays on disk and how sleep and wake work.";
 
 export const metadata: Metadata = {
   title: absoluteTitle(title),
@@ -33,7 +33,7 @@ function comparison(managed: boolean, paidSleep: boolean) {
     },
     {
       title: "An isolated place to run code",
-      body: "gVisor handles Linux system calls in a separate application kernel, reducing the code’s direct access to the host kernel. What your code can reach depends on the permissions and credentials you give it.",
+      body: "A separate application kernel handles Linux system calls, reducing the code’s direct access to the host kernel. What your code can reach depends on the permissions and credentials you give it.",
     },
     ...(paidSleep ? [{
       title: "Sleep on a full computer",
@@ -52,7 +52,7 @@ export default async function SandboxesPage() {
         <header className={`${styles.masthead} ${local.masthead}`}>
           <span className={styles.eyebrow}>Hivra computers</span>
           <h1>Linux sandboxes.</h1>
-          <p>A lightweight Linux workspace with a terminal, persistent files and gVisor isolation. Use a sandbox when your work needs a shell, not a whole virtual machine.</p>
+          <p>A lightweight Linux workspace with a terminal, persistent files and application-kernel isolation. Use a sandbox when your work needs a shell, not a whole virtual machine.</p>
           <ActionLinks items={[
             { label: "Compare computer types", href: "#compare-computers", kind: "primary" },
             { label: "Open Launch", href: buildLaunchHref({ kind: "computer" }), kind: "secondary" },
@@ -63,7 +63,7 @@ export default async function SandboxesPage() {
           <h2 id="sandbox-access">{managed ? "Two ways to run a sandbox" : "Run a sandbox on your server"}</h2>
           <div className={local.prose}>
             <p><strong>Your server.</strong> Connect a compatible Linux server and choose Linux Sandbox in Launch.</p>
-            {managed && <p><strong>Hivra Cloud.</strong> On a paid plan, pick Linux Sandbox in Launch for a Light computer that Hivra manages for you.</p>}
+            {managed && <p><strong>Hivra Cloud.</strong> On a paid plan, pick Linux Sandbox in Launch for a managed cloud sandbox that Hivra runs for you.</p>}
           </div>
         </section>
 
