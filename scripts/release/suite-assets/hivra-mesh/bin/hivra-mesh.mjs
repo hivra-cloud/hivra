@@ -327,6 +327,36 @@ export async function runMeshCli(
       );
       return false;
     };
+    const ensureMeshWriteAllowed = (commandName) => {
+      const policy = readAgentPolicy({ homeDir, env });
+      if (policy?.exists && policy.tier === "observe") {
+        writeErr(
+          stdout,
+          stderr,
+          json,
+          commandName,
+          `Permission denied: read-only ("observe") mode blocks "${commandName}".`,
+          { code: "permission_denied", data: { tier: policy.tier } },
+        );
+        return false;
+      }
+      return true;
+    };
+    const ensureNotWakeObserveCapped = (commandName) => {
+      const policy = readAgentPolicy({ homeDir, env });
+      if (policy?.wakeTierCap === "observe") {
+        writeErr(
+          stdout,
+          stderr,
+          json,
+          commandName,
+          `Permission denied: read-only ("observe") wake cap blocks "${commandName}".`,
+          { code: "permission_denied", data: { tier: policy.tier, wakeTierCap: policy.wakeTierCap } },
+        );
+        return false;
+      }
+      return true;
+    };
     const rawSocketFlag = flags.socket !== undefined ? String(flags.socket).trim() : "";
     const socketPath = rawSocketFlag
       ? /^\\\\\.\\pipe\\/i.test(rawSocketFlag)
@@ -403,6 +433,7 @@ export async function runMeshCli(
       if (positionals.length > 1) {
         throw new Error(`Unexpected extra argument(s): ${positionals.slice(1).join(" ")}.`);
       }
+      if (!ensureNotWakeObserveCapped("link")) return 1;
       if (!ensureMeshFeatureEnabled("link")) return 1;
       const dryRun = Boolean(flags["dry-run"]);
       const rawAgents = String(flags.agent || flags.agents || "").trim();
@@ -443,6 +474,7 @@ export async function runMeshCli(
       if (normalizedPositionals.length > 1) {
         throw new Error(`Unexpected extra argument(s): ${normalizedPositionals.slice(1).join(" ")}.`);
       }
+      if (!ensureNotWakeObserveCapped("start")) return 1;
       if (!isFeatureEnabled("agent-mesh", effectiveCliDir)) {
         saveFeatures({ "agent-mesh": true }, effectiveCliDir);
       }
@@ -464,6 +496,7 @@ export async function runMeshCli(
       if (positionals.length > 1) {
         throw new Error(`Unexpected extra argument(s): ${positionals.slice(1).join(" ")}.`);
       }
+      if (!ensureNotWakeObserveCapped("restart")) return 1;
       if (!ensureMeshFeatureEnabled("restart")) return 1;
       let managed = null;
       const uid = typeof process.getuid === "function" ? process.getuid() : null;
@@ -486,7 +519,7 @@ export async function runMeshCli(
       const canUseManagedService =
         flags.socket === undefined &&
         !hasCustomSocketEnv &&
-        !process.env.NODE_TEST_CONTEXT &&
+        !(env?.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT) &&
         isHostDefaultHome &&
         isDefaultStateDir &&
         path.resolve(socketPath) === path.resolve(defaultAutostartSocket) &&
@@ -592,6 +625,22 @@ export async function runMeshCli(
       "alias",
       "wakes",
     ]);
+    const observeBlockedStandaloneCmd = (() => {
+      if (["checkin", "send", "ask", "reply"].includes(cmd)) return cmd;
+      if (cmd === "inbox" && !flags.peek && Boolean(flags.ack || flags["mark-read"])) return "inbox --ack";
+      if (cmd === "alias") {
+        const sub = positionals[1] || "ls";
+        if (sub === "set") return "alias set";
+        if (sub === "rm" || sub === "remove" || sub === "delete") return "alias rm";
+      }
+      if (cmd === "wakes") {
+        const sub = positionals[1] || "ls";
+        if (sub === "cancel" || sub === "pause" || sub === "resume") return `wakes ${sub}`;
+      }
+      return null;
+    })();
+    if (observeBlockedStandaloneCmd && !ensureMeshWriteAllowed(observeBlockedStandaloneCmd)) return 1;
+
     if (DAEMON_BACKED_STANDALONE_COMMANDS.has(cmd)) {
       if (!ensureMeshFeatureEnabled(rawCmd === "peers" ? "peers" : cmd)) return 1;
       const ensureRes = await ensureMeshDaemon({ socketPath, cliDir: effectiveCliDir, homeDir, env });
@@ -637,6 +686,7 @@ export async function runMeshCli(
     }
 
     if (cmd === "checkin") {
+      if (!ensureMeshWriteAllowed("checkin")) return 1;
       const cwdResolved = path.resolve(flags.cwd !== undefined ? String(flags.cwd) : process.cwd());
       const runtime = flags.runtime !== undefined ? String(flags.runtime).trim() : "local-cli";
       const sessionRef = flags.session !== undefined ? String(flags.session).trim() : undefined;
@@ -672,6 +722,7 @@ export async function runMeshCli(
     }
 
     if (cmd === "send") {
+      if (!ensureMeshWriteAllowed("send")) return 1;
       const rawTarget = positionals[1];
       const body = positionals.slice(2).join(" ").trim();
       if (!rawTarget || !body) {
@@ -708,23 +759,35 @@ export async function runMeshCli(
         return 1;
       }
       const targetPeerId = resolved.peer?.peer_id || rawTarget;
-      const res = await sendPeerMessage(
-        {
-          toPeerId: targetPeerId,
-          body,
-          location: resolved.peer?.location || location,
-          fromPeerId,
-          threadId: flags.thread !== undefined ? String(flags.thread) : undefined,
-          inReplyTo: flags["reply-to"] !== undefined ? String(flags["reply-to"]) : undefined,
-          cwd: sendCwd,
-          files: flags.files ? String(flags.files).split(",").map((s) => s.trim()).filter(Boolean) : undefined,
-          withGit: !flags["no-git"],
-          ping: !flags["no-ping"],
-          silenceTimeoutMs: flags["silence-timeout"] !== undefined ? Number(flags["silence-timeout"]) : undefined,
-          maxDurationMs: flags["max-duration"] !== undefined ? Number(flags["max-duration"]) : undefined,
-        },
-        { socketPath, env },
-      );
+      let res;
+      try {
+        res = await sendPeerMessage(
+          {
+            toPeerId: targetPeerId,
+            body,
+            location: resolved.peer?.location || location,
+            fromPeerId,
+            threadId: flags.thread !== undefined ? String(flags.thread) : undefined,
+            inReplyTo: flags["reply-to"] !== undefined ? String(flags["reply-to"]) : undefined,
+            cwd: sendCwd,
+            files: flags.files ? String(flags.files).split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+            withGit: !flags["no-git"],
+            ping: !flags["no-ping"],
+            silenceTimeoutMs: flags["silence-timeout"] !== undefined ? Number(flags["silence-timeout"]) : undefined,
+            maxDurationMs: flags["max-duration"] !== undefined ? Number(flags["max-duration"]) : undefined,
+          },
+          { socketPath, env },
+        );
+      } catch (err) {
+        if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+          writeErr(stdout, stderr, json, "send", err.message, {
+            code: err.code,
+            candidates: err.candidates || [],
+          });
+          return 1;
+        }
+        throw err;
+      }
       let waitRes = null;
       if (flags.wait !== undefined && res?.envelope?.message_id) {
         const waitMs = Number.isFinite(Number(flags.wait)) ? Number(flags.wait) : 30_000;
@@ -742,6 +805,7 @@ export async function runMeshCli(
     }
 
     if (cmd === "ask") {
+      if (!ensureMeshWriteAllowed("ask")) return 1;
       const rawTarget = positionals[1];
       const question = positionals.slice(2).join(" ").trim();
       if (!rawTarget || !question) {
@@ -782,23 +846,35 @@ export async function runMeshCli(
         stderr.write(`Waking ${rtDisplay}${topicPreview ? ` ("${topicPreview}")` : ""}…\n`);
       }
       const startedMs = Date.now();
-      const res = await askPeer(
-        {
-          toPeerId: targetPeer.peer_id,
-          question,
-          location: targetPeer.location || location,
-          fromPeerId,
-          threadId: flags.thread !== undefined ? String(flags.thread) : undefined,
-          wake: wantWake,
-          timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : undefined,
-          silenceTimeoutMs: flags["silence-timeout"] !== undefined ? Number(flags["silence-timeout"]) : undefined,
-          maxDurationMs: flags["max-duration"] !== undefined ? Number(flags["max-duration"]) : undefined,
-          cwd: askCwd,
-          files: flags.files ? String(flags.files).split(",").map((s) => s.trim()).filter(Boolean) : undefined,
-          withGit: !flags["no-git"],
-        },
-        { socketPath, env },
-      );
+      let res;
+      try {
+        res = await askPeer(
+          {
+            toPeerId: targetPeer.peer_id,
+            question,
+            location: targetPeer.location || location,
+            fromPeerId,
+            threadId: flags.thread !== undefined ? String(flags.thread) : undefined,
+            wake: wantWake,
+            timeoutMs: flags.timeout !== undefined ? Number(flags.timeout) : undefined,
+            silenceTimeoutMs: flags["silence-timeout"] !== undefined ? Number(flags["silence-timeout"]) : undefined,
+            maxDurationMs: flags["max-duration"] !== undefined ? Number(flags["max-duration"]) : undefined,
+            cwd: askCwd,
+            files: flags.files ? String(flags.files).split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+            withGit: !flags["no-git"],
+          },
+          { socketPath, env },
+        );
+      } catch (err) {
+        if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+          writeErr(stdout, stderr, json, "ask", err.message, {
+            code: err.code,
+            candidates: err.candidates || [],
+          });
+          return 1;
+        }
+        throw err;
+      }
       const elapsedSec = ((Date.now() - startedMs) / 1000).toFixed(1);
       if (wantWake && !res.answer && res.routed === "local_inbox_fallback") {
         const errMsg = res.wake?.reason || res.wake?.error || `Could not wake ${rtDisplay}.`;
@@ -817,6 +893,7 @@ export async function runMeshCli(
     }
 
     if (cmd === "reply") {
+      if (!ensureMeshWriteAllowed("reply")) return 1;
       const messageId = positionals[1];
       const body = positionals.slice(2).join(" ").trim();
       if (!messageId || !body) {
@@ -841,6 +918,7 @@ export async function runMeshCli(
 
     if (cmd === "inbox") {
       const shouldAck = flags.peek ? false : Boolean(flags.ack || flags["mark-read"]);
+      if (shouldAck && !ensureMeshWriteAllowed("inbox --ack")) return 1;
       const explicitPeer = flags.peer !== undefined ? String(flags.peer) : positionals[1] || "";
       if (explicitPeer) {
         const res = await readPeerInbox(explicitPeer, {
@@ -896,14 +974,27 @@ export async function runMeshCli(
         return 0;
       }
       if (sub === "set") {
+        if (!ensureMeshWriteAllowed("alias set")) return 1;
         const aliasName = positionals[2];
         const target = positionals[3];
         if (!aliasName || !target) throw new Error("Usage: hivra-mesh alias set <alias> <peer>");
-        const res = await setPeerAlias({ alias: aliasName, peerId: target, location }, { socketPath });
-        writeOut(stdout, json, { ok: true, command: "alias", data: res }, [`ALIAS  ${res.alias} -> ${res.peer_id}`]);
-        return 0;
+        try {
+          const res = await setPeerAlias({ alias: aliasName, peerId: target, location }, { socketPath });
+          writeOut(stdout, json, { ok: true, command: "alias", data: res }, [`ALIAS  ${res.alias} -> ${res.peer_id}`]);
+          return 0;
+        } catch (err) {
+          if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+            writeErr(stdout, stderr, json, "alias", err.message, {
+              code: err.code,
+              candidates: err.candidates || [],
+            });
+            return 1;
+          }
+          throw err;
+        }
       }
       if (sub === "rm" || sub === "remove" || sub === "delete") {
+        if (!ensureMeshWriteAllowed("alias rm")) return 1;
         const aliasName = positionals[2];
         if (!aliasName) throw new Error("Usage: hivra-mesh alias rm <alias>");
         const res = await removePeerAlias(aliasName, { socketPath });
@@ -941,6 +1032,7 @@ export async function runMeshCli(
         return 0;
       }
       if (sub === "cancel") {
+        if (!ensureMeshWriteAllowed("wakes cancel")) return 1;
         const wakeId = positionals[2];
         if (!wakeId) throw new Error("Usage: hivra-mesh wakes cancel <wake-id>");
         const res = await cancelPeerWake(wakeId, { socketPath });
@@ -950,6 +1042,7 @@ export async function runMeshCli(
         return 0;
       }
       if (sub === "pause" || sub === "resume") {
+        if (!ensureMeshWriteAllowed(`wakes ${sub}`)) return 1;
         const target = positionals[2];
         if (!target) throw new Error(`Usage: hivra-mesh wakes ${sub} <peer>`);
         const res = await setPeerWakeQueuePaused(target, sub === "pause", { socketPath });
@@ -995,6 +1088,7 @@ export async function runMeshCli(
         return 0;
       }
       if (sub === "enable") {
+        if (!ensureNotWakeObserveCapped("autostart enable")) return 1;
         if (!ensureMeshFeatureEnabled("autostart enable")) return 1;
         const res = enableMeshAutostart({
           homeDir,
@@ -1010,6 +1104,7 @@ export async function runMeshCli(
         return 0;
       }
       if (sub === "disable") {
+        if (!ensureNotWakeObserveCapped("autostart disable")) return 1;
         const res = disableMeshAutostart({
           homeDir,
           platform,
@@ -1029,6 +1124,7 @@ export async function runMeshCli(
       if (positionals.length > 1) {
         throw new Error(`Unexpected extra argument(s): ${positionals.slice(1).join(" ")}.`);
       }
+      if (!ensureNotWakeObserveCapped("stop")) return 1;
       const res = await stopMeshDaemon({ socketPath });
       const lines = [
         res.alreadyStopped
@@ -1045,6 +1141,7 @@ export async function runMeshCli(
       if (normalizedPositionals.length > 1) {
         throw new Error(`Unexpected extra argument(s): ${normalizedPositionals.slice(1).join(" ")}.`);
       }
+      if (!ensureNotWakeObserveCapped("serve")) return 1;
       if (!ensureMeshFeatureEnabled("serve")) return 1;
       const maxSunPathBytes = process.platform === "darwin" ? 104 : 108;
       if (process.platform !== "win32" && Buffer.byteLength(socketPath, "utf8") >= maxSunPathBytes) {

@@ -301,22 +301,30 @@ export async function handleMeshMcpToolCall(
       );
     }
     const wantWake = name === "hivra_peer_ask" ? Boolean(args.wake) : args.wake !== false;
-    const res = await askPeer(
-      {
-        fromPeerId: senderPeerId,
-        toPeerId: resolved.peer.peer_id,
-        question,
-        location: resolved.peer.location || location,
-        wake: wantWake,
-        silenceTimeoutMs: typeof args.silence_timeout_ms === "number" ? args.silence_timeout_ms : undefined,
-        maxDurationMs: typeof args.max_duration_ms === "number" ? args.max_duration_ms : undefined,
-        threadId: typeof args.thread_id === "string" ? args.thread_id : undefined,
-        files,
-        withGit: args.with_git !== false,
-        cwd: askCwd,
-      },
-      { socketPath, env },
-    );
+    let res;
+    try {
+      res = await askPeer(
+        {
+          fromPeerId: senderPeerId,
+          toPeerId: resolved.peer.peer_id,
+          question,
+          location: resolved.peer.location || location,
+          wake: wantWake,
+          silenceTimeoutMs: typeof args.silence_timeout_ms === "number" ? args.silence_timeout_ms : undefined,
+          maxDurationMs: typeof args.max_duration_ms === "number" ? args.max_duration_ms : undefined,
+          threadId: typeof args.thread_id === "string" ? args.thread_id : undefined,
+          files,
+          withGit: args.with_git !== false,
+          cwd: askCwd,
+        },
+        { socketPath, env },
+      );
+    } catch (err) {
+      if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+        return toolResult({ ok: false, code: err.code, error: err.message, candidates: err.candidates || [] }, true);
+      }
+      throw err;
+    }
     if (wantWake && !res.answer && res.routed === "local_inbox_fallback") {
       return toolResult(
         {
@@ -374,22 +382,29 @@ export async function handleMeshMcpToolCall(
       );
     }
     const targetId = resolved.peer?.peer_id || rawTarget;
-    const res = await sendPeerMessage(
-      {
-        fromPeerId: senderPeerId,
-        toPeerId: targetId,
-        body,
-        location: resolved.peer?.location || location,
-        threadId: typeof args.thread_id === "string" ? args.thread_id : undefined,
-        inReplyTo: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
-        files,
-        withGit: args.with_git !== false,
-        ping: args.no_ping !== true,
-        cwd: sendCwd,
-      },
-      { socketPath, env },
-    );
-    return toolResult(res);
+    try {
+      const res = await sendPeerMessage(
+        {
+          fromPeerId: senderPeerId,
+          toPeerId: targetId,
+          body,
+          location: resolved.peer?.location || location,
+          threadId: typeof args.thread_id === "string" ? args.thread_id : undefined,
+          inReplyTo: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
+          files,
+          withGit: args.with_git !== false,
+          ping: args.no_ping !== true,
+          cwd: sendCwd,
+        },
+        { socketPath, env },
+      );
+      return toolResult(res);
+    } catch (err) {
+      if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+        return toolResult({ ok: false, code: err.code, error: err.message, candidates: err.candidates || [] }, true);
+      }
+      throw err;
+    }
   }
 
   if (name === "mesh_reply" || name === "hivra_peer_reply") {

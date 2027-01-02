@@ -157,7 +157,16 @@ export async function applyFeatureToggle(
     } else {
       // Persist agent-mesh=false BEFORE stopping so launchd KeepAlive respawns immediately see disabled and exit.
       saved = saveFeatures({ [featureId]: false }, effectiveCliDir);
-      effect = await stopMeshDaemon({ socketPath });
+      try {
+        effect = await stopMeshDaemon({ socketPath });
+      } catch (err) {
+        try {
+          saveFeatures({ [featureId]: previous }, effectiveCliDir);
+        } catch {
+          // Best-effort rollback on stop throw.
+        }
+        throw err;
+      }
     }
   } else if (featureId === "shared-memory") {
     if (!nextEnabled) {

@@ -378,7 +378,12 @@ function normalizePathForCompare(p) {
 }
 
 function stripMacPrivate(p) {
-  return p.startsWith("/private/") ? p.slice("/private".length) : p;
+  if (typeof p !== "string") return "";
+  let out = p;
+  // Strip APFS data-volume and /private prefixes case-insensitively (e.g. /System/Volumes/Data/Private/var/...).
+  out = out.replace(/^\/system\/volumes\/data(?=\/)/i, "");
+  out = out.replace(/^\/private(?=\/)/i, "");
+  return out;
 }
 
 function canonicalizePath(p) {
@@ -392,9 +397,16 @@ function canonicalizePath(p) {
 
 function isSameCanonicalPath(a, b) {
   if (!a || !b) return false;
-  const ca = stripMacPrivate(canonicalizePath(a)).normalize("NFC").toLowerCase();
-  const cb = stripMacPrivate(canonicalizePath(b)).normalize("NFC").toLowerCase();
-  return ca === cb;
+  const normalize = (p) => {
+    const resolved = path.resolve(p);
+    let canon = canonicalizePath(resolved);
+    const stripped = stripMacPrivate(resolved);
+    if (canon === resolved && stripped !== resolved) {
+      canon = canonicalizePath(stripped);
+    }
+    return stripMacPrivate(canon).normalize("NFC").toLowerCase();
+  };
+  return normalize(a) === normalize(b);
 }
 
 function canonicalizeWithMissingTail(p) {
@@ -431,11 +443,34 @@ function relativeSubpathForPair(rawTarget, rawBase) {
   return null;
 }
 
+function canonicalizeMacWithMissingTail(p) {
+  const resolved = path.resolve(p);
+  const stripped = stripMacPrivate(resolved);
+  if (stripped !== resolved) {
+    // When a macOS APFS (/System/Volumes/Data/...) or /Private/... prefix does not exist on disk
+    // (e.g. /private/<home>/... on macOS or /System/Volumes/Data/<tmp> on Linux), canonicalizing the
+    // raw path stops at / or /private without dereferencing symlinks inside the real target.
+    let rawExists = false;
+    try {
+      fs.lstatSync(resolved);
+      rawExists = true;
+    } catch {
+      rawExists = false;
+    }
+    if (!rawExists) {
+      return canonicalizeWithMissingTail(stripped);
+    }
+  }
+  return canonicalizeWithMissingTail(resolved);
+}
+
 function relativeSubpathIfInside(targetPath, baseDir) {
   if (!targetPath || !baseDir) return null;
   // Resolve existing ancestors via realpathSync so symlink escapes out of baseDir are rejected
-  // while still matching non-existent tails beneath a symlinked baseDir.
-  return relativeSubpathForPair(canonicalizeWithMissingTail(targetPath), canonicalizeWithMissingTail(baseDir));
+  // while still matching non-existent tails and macOS APFS / /Private prefixes beneath a symlinked baseDir.
+  const canonBase = canonicalizeMacWithMissingTail(baseDir);
+  const canonTarget = canonicalizeMacWithMissingTail(targetPath);
+  return relativeSubpathForPair(canonTarget, canonBase);
 }
 
 function isStrictlyInsideCanonical(targetPath, baseDir) {
@@ -452,20 +487,14 @@ function isStrictlyInsideCanonical(targetPath, baseDir) {
 function addMacHomeVariants(homeBases, candidate) {
   if (!candidate) return;
   homeBases.add(candidate);
-  const lower = candidate.toLowerCase();
-  if (lower.startsWith("/users/")) {
-    homeBases.add(`/private${candidate}`);
-    homeBases.add(`/System/Volumes/Data${candidate}`);
-  } else if (lower.startsWith("/private/users/")) {
-    const stripped = candidate.slice("/private".length);
+  const stripped = stripMacPrivate(candidate);
+  if (stripped) {
     homeBases.add(stripped);
-    homeBases.add(`/System/Volumes/Data${stripped}`);
-  } else if (lower.startsWith("/system/volumes/data/users/")) {
-    const stripped = candidate.slice("/System/Volumes/Data".length);
-    homeBases.add(stripped);
-    homeBases.add(`/private${stripped}`);
-  } else if (lower.startsWith("/private/")) {
-    homeBases.add(candidate.slice("/private".length));
+    if (stripped.startsWith("/")) {
+      homeBases.add(`/private${stripped}`);
+      homeBases.add(`/System/Volumes/Data${stripped}`);
+      homeBases.add(`/System/Volumes/Data/private${stripped}`);
+    }
   }
 }
 
@@ -627,15 +656,70 @@ function scanDirForTccHits(dir, homeDir, hits, depth = 0, maxDepth = 4) {
   }
 }
 
+function cloneShadowTreeSpec(spec) {
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(spec)) {
+    out[k.toLowerCase()] = v && typeof v === "object" ? cloneShadowTreeSpec(v) : v;
+  }
+  return out;
+}
+
+function insertShadowFilterLeaf(rootSpec, segments) {
+  let cur = rootSpec;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg || seg === "." || seg === "..") return;
+    const key = seg.toLowerCase();
+    if (cur[key] === "FILTER_SKILLS") {
+      // Never downgrade an existing recursive FILTER_SKILLS leaf into a narrower sub-object.
+      return;
+    }
+    if (i === segments.length - 1) {
+      cur[key] = "FILTER_SKILLS";
+      return;
+    }
+    if (!cur[key] || typeof cur[key] !== "object") {
+      cur[key] = Object.create(null);
+    }
+    cur = cur[key];
+  }
+}
+
+function collectCustomInHomeSkillTrees(homeDir, env) {
+  const extraScanDirs = [];
+  const extraSpecPaths = [];
+  if (!homeDir || !env) return { extraScanDirs, extraSpecPaths };
+  const customConfigs = [
+    [env.CLAUDE_CONFIG_DIR, [["skills"], ["commands"]]],
+    [env.CODEX_HOME, [["skills"]]],
+    [env.GEMINI_CLI_HOME, [["skills"], ["config", "skills"], ["antigravity", "skills"]]],
+  ];
+  for (const [rawDir, subdirs] of customConfigs) {
+    if (typeof rawDir !== "string" || !rawDir.trim()) continue;
+    const trimmed = rawDir.trim();
+    if (resolvesToMacOsTccPath(trimmed, homeDir)) continue;
+    const rel = relativeSubpathIfInside(trimmed, homeDir);
+    if (rel === null) continue;
+    const relParts = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+    for (const sub of subdirs) {
+      const fullSegments = [...relParts, ...sub];
+      extraScanDirs.push(path.join(homeDir, ...fullSegments));
+      extraSpecPaths.push(fullSegments);
+    }
+  }
+  return { extraScanDirs, extraSpecPaths };
+}
+
 /**
  * Finds skill/command entries whose symlink chains resolve into macOS TCC-protected folders
  * (iCloud Drive, Desktop, Documents, Downloads), which block launchd child processes in kernel open().
  * Always checks resolvesToMacOsTccPath(dir) BEFORE opening dir with readdirSync.
  */
-export function findTccLinkedSkillEntries(homeDir = os.homedir()) {
+export function findTccLinkedSkillEntries(homeDir = os.homedir(), { env = process.env } = {}) {
   if (!homeDir || !fs.existsSync(homeDir)) return [];
   const hits = [];
-  const scanDirs = [
+  const { extraScanDirs } = collectCustomInHomeSkillTrees(homeDir, env);
+  const scanDirs = [...new Set([
     path.join(homeDir, ".claude", "skills"),
     path.join(homeDir, ".claude", "commands"),
     path.join(homeDir, ".agents", "skills"),
@@ -644,7 +728,8 @@ export function findTccLinkedSkillEntries(homeDir = os.homedir()) {
     path.join(homeDir, ".gemini", "config", "skills"),
     path.join(homeDir, ".gemini", "antigravity", "skills"),
     path.join(homeDir, ".cursor", "skills"),
-  ];
+    ...extraScanDirs,
+  ])];
   for (const dir of scanDirs) {
     scanDirForTccHits(dir, homeDir, hits, 0, 4);
   }
@@ -676,12 +761,18 @@ export function prepareTccSafeWakeHome({
   if (platform !== "darwin" || !homeDir || env?.HIVRA_DISABLE_TCC_SHADOW_HOME === "1") {
     return { effectiveHome: homeDir, shadowed: false, skippedPaths: [], cleanup: () => {} };
   }
-  const tccHits = findTccLinkedSkillEntries(homeDir);
+  const tccHits = findTccLinkedSkillEntries(homeDir, { env });
   if (tccHits.length === 0 && !forceShadow) {
     return { effectiveHome: homeDir, shadowed: false, skippedPaths: [], cleanup: () => {} };
   }
+  const shadowSpec = cloneShadowTreeSpec(TCC_FILTERED_SKILL_TREES);
+  for (const segs of collectCustomInHomeSkillTrees(homeDir, env).extraSpecPaths) {
+    insertShadowFilterLeaf(shadowSpec, segs);
+  }
 
   const normalizedHits = tccHits.map((h) => normalizePathForCompare(h));
+  const normalizedHitSet = new Set(normalizedHits);
+  const isExactHit = (entryPath) => normalizedHitSet.has(normalizePathForCompare(entryPath));
   const subtreeHasHit = (dirPath) => {
     const abs = normalizePathForCompare(dirPath);
     return normalizedHits.some((h) => h === abs || h.startsWith(abs + path.sep));
@@ -699,7 +790,7 @@ export function prepareTccSafeWakeHome({
 
     const mirrorSkillsDir = (srcDir, destDir, depth = 0) => {
       fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
-      if (resolvesToMacOsTccPath(srcDir, homeDir)) {
+      if (resolvesToMacOsTccPath(srcDir, homeDir) || isExactHit(srcDir)) {
         skippedPaths.push(srcDir);
         return;
       }
@@ -712,7 +803,7 @@ export function prepareTccSafeWakeHome({
       for (const ent of entries) {
         const src = path.join(srcDir, ent.name);
         const dst = path.join(destDir, ent.name);
-        if (resolvesToMacOsTccPath(src, homeDir)) {
+        if (resolvesToMacOsTccPath(src, homeDir) || isExactHit(src)) {
           skippedPaths.push(src);
           continue;
         }
@@ -739,7 +830,7 @@ export function prepareTccSafeWakeHome({
       for (const ent of entries) {
         const src = path.join(srcDir, ent.name);
         const dst = path.join(destDir, ent.name);
-        if (resolvesToMacOsTccPath(src, homeDir)) {
+        if (resolvesToMacOsTccPath(src, homeDir) || isExactHit(src)) {
           skippedPaths.push(src);
           continue;
         }
@@ -762,7 +853,7 @@ export function prepareTccSafeWakeHome({
       }
     };
 
-    shadowTree(homeDir, shadowHome, TCC_FILTERED_SKILL_TREES);
+    shadowTree(homeDir, shadowHome, shadowSpec);
     return {
       effectiveHome: shadowHome,
       shadowed: true,
@@ -1019,7 +1110,8 @@ const WAKE_TIER_RANK = {
 
 function mergeMonotonicTierCap(a, b) {
   const parse = (val) => {
-    if (typeof val !== "string") return null;
+    if (val === undefined || val === null) return null;
+    if (typeof val !== "string") return "observe";
     const trimmed = val.trim().toLowerCase();
     if (!trimmed) return null;
     return Object.prototype.hasOwnProperty.call(WAKE_TIER_RANK, trimmed) ? trimmed : "observe";
@@ -1098,29 +1190,31 @@ function buildChildEnv({
 
   // Always scrub macOS TCC-pointing runtime env overrides even when shadow HOME is inactive.
   if (platform === "darwin" && realHomeDir) {
-    if (typeof nextEnv.PWD === "string" && nextEnv.PWD.trim() && resolvesToMacOsTccPath(nextEnv.PWD, realHomeDir)) {
+    const trimmedPwd = typeof nextEnv.PWD === "string" ? nextEnv.PWD.trim() : "";
+    if (trimmedPwd && resolvesToMacOsTccPath(trimmedPwd, realHomeDir)) {
       delete nextEnv.PWD;
     }
     for (const key of SHADOW_REMAPPED_RUNTIME_ENV_KEYS) {
-      const val = nextEnv[key];
-      if (typeof val === "string" && val.trim() && resolvesToMacOsTccPath(val, realHomeDir)) {
+      const trimmedVal = typeof nextEnv[key] === "string" ? nextEnv[key].trim() : "";
+      if (trimmedVal && resolvesToMacOsTccPath(trimmedVal, realHomeDir)) {
         delete nextEnv[key];
       }
     }
   }
 
   if (shadowed && realHomeDir && effectiveHome && platform !== "win32") {
+    const trimmedPwd = typeof nextEnv.PWD === "string" ? nextEnv.PWD.trim() : "";
     if (cwd) {
       nextEnv.PWD = cwd;
-    } else if (typeof nextEnv.PWD === "string" && nextEnv.PWD.trim()) {
-      if (relativeSubpathIfInside(nextEnv.PWD, realHomeDir) !== null) {
+    } else if (trimmedPwd) {
+      if (relativeSubpathIfInside(trimmedPwd, realHomeDir) !== null) {
         delete nextEnv.PWD;
       }
     }
     for (const key of SHADOW_REMAPPED_RUNTIME_ENV_KEYS) {
-      const val = nextEnv[key];
-      if (typeof val !== "string" || !val.trim()) continue;
-      const rel = relativeSubpathIfInside(val, realHomeDir);
+      const trimmedVal = typeof nextEnv[key] === "string" ? nextEnv[key].trim() : "";
+      if (!trimmedVal) continue;
+      const rel = relativeSubpathIfInside(trimmedVal, realHomeDir);
       if (rel !== null) {
         nextEnv[key] = rel ? path.join(effectiveHome, rel) : effectiveHome;
       }

@@ -33,6 +33,7 @@ import {
 } from "./memory-bridge.mjs";
 import { evaluateCompletionGate, evaluatePreToolGuard, loadActiveContract, recordTrajectoryEvent } from "./accountability/index.mjs";
 import { isSecretPath } from "./move-engine.mjs";
+import { readAgentPolicy } from "./session-bridge.mjs";
 import {
   DEFAULT_WAKE_MAX_DURATION_MS,
   formatUntrustedPeerEnvelope,
@@ -197,6 +198,10 @@ export async function ensureMeshDaemon({
 } = {}) {
   if (await isMeshDaemonHealthy({ socketPath })) {
     return { started: false, socketPath };
+  }
+  const policy = readAgentPolicy({ homeDir: homeDir || undefined, env });
+  if (policy?.wakeTierCap === "observe") {
+    return { started: false, socketPath, warning: 'Mesh daemon autostart is blocked under read-only ("observe") wake cap' };
   }
 
   const lockPath = `${socketPath}.start.lock`;
@@ -1002,6 +1007,9 @@ function assertSafeOutputTarget(targetPath) {
     if (st.isDirectory()) {
       throw new Error(`Refusing to overwrite directory as artifact file: ${targetPath}`);
     }
+    if (!st.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular file as artifact target: ${targetPath}`);
+    }
   } catch (e) {
     if (e?.code !== "ENOENT") throw e;
   }
@@ -1476,6 +1484,7 @@ export async function fetchPeerArtifact(
   artifactId,
   {
     outputPath,
+    noDiskWrite = false,
     socketPath = resolveMeshSocketPath(),
     brainStateDir,
     fetchImpl = globalThis.fetch,
@@ -1504,6 +1513,13 @@ export async function fetchPeerArtifact(
     !rawBaseName || rawBaseName === "." || rawBaseName === ".." ? `${cleanId}.bin` : rawBaseName;
 
   const cleanOutputPath = typeof outputPath === "string" && outputPath.trim() ? outputPath.trim() : null;
+  if (cleanOutputPath && noDiskWrite) {
+    const err = new Error(
+      'Permission denied: writing fetched artifacts to disk is blocked in read-only ("observe") mode. Upgrade with: hivra setup --tier workspace-coop',
+    );
+    err.code = "permission_denied";
+    throw err;
+  }
   if (cleanOutputPath) {
     assertSafeOutputTarget(path.resolve(cleanOutputPath));
   }
@@ -1519,6 +1535,7 @@ export async function fetchPeerArtifact(
       try {
         fs.copyFileSync(art.local_blob_path, stagingPath, fs.constants.COPYFILE_EXCL);
         try { fs.chmodSync(stagingPath, 0o600); } catch {}
+        assertSafeOutputTarget(targetPath);
         fs.renameSync(stagingPath, targetPath);
       } catch (err) {
         try { fs.unlinkSync(stagingPath); } catch {}
@@ -1530,6 +1547,14 @@ export async function fetchPeerArtifact(
   }
 
   if (download?.url) {
+    const isBinaryTarget = Boolean(art?.is_binary || cleanOutputPath);
+    if (noDiskWrite && isBinaryTarget) {
+      const err = new Error(
+        'Permission denied: downloading binary cloud artifacts to disk is blocked in read-only ("observe") mode. Upgrade with: hivra setup --tier workspace-coop',
+      );
+      err.code = "permission_denied";
+      throw err;
+    }
     const brainCfg = (() => {
       try {
         return loadBrainConfig(resolveBrainStateDir(brainStateDir));
@@ -1548,7 +1573,6 @@ export async function fetchPeerArtifact(
         try { await dlRes.body?.cancel?.(); } catch {}
         throw new Error(`Failed to download cloud artifact (HTTP ${dlRes.status})`);
       }
-      const isBinaryTarget = Boolean(art?.is_binary || cleanOutputPath);
       const effectiveMaxBytes =
         Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
           ? Number(maxBytes)
@@ -1575,6 +1599,7 @@ export async function fetchPeerArtifact(
             signal: abortController.signal,
           });
           try {
+            assertSafeOutputTarget(targetPath);
             fs.renameSync(stagingPath, targetPath);
           } catch (err) {
             try { fs.unlinkSync(stagingPath); } catch {}
@@ -1610,8 +1635,8 @@ export async function fetchPeerArtifact(
     }
   }
 
-  if (outputPath && typeof art?.content === "string") {
-    const targetPath = path.resolve(outputPath);
+  if (cleanOutputPath && typeof art?.content === "string") {
+    const targetPath = path.resolve(cleanOutputPath);
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     const stagingPath = path.join(
       path.dirname(targetPath),
@@ -1619,6 +1644,7 @@ export async function fetchPeerArtifact(
     );
     try {
       fs.writeFileSync(stagingPath, art.content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      assertSafeOutputTarget(targetPath);
       fs.renameSync(stagingPath, targetPath);
     } catch (err) {
       try { fs.unlinkSync(stagingPath); } catch {}
@@ -2280,6 +2306,12 @@ export async function runAgentHook({
     cleanupBgCaptureFile();
     return { emitted: false, additionalContext: null };
   }
+  const hookPolicy = readAgentPolicy({ homeDir, env });
+  if (hookPolicy?.wakeTierCap === "observe") {
+    cleanupBgCaptureFile();
+    return { emitted: false, skipped: "observe_wake_cap", additionalContext: null };
+  }
+  const isObserveHost = Boolean(hookPolicy?.exists && hookPolicy.tier === "observe");
   const effectiveCliDir = resolveEffectiveCliDir({ cliDir, homeDir, env });
   const features = loadFeatures(effectiveCliDir);
   if (!features["agent-hooks"]) {
@@ -2354,7 +2386,7 @@ export async function runAgentHook({
   }
 
   let meshSocketExists = meshEnabled && (fs.existsSync(socketPath) || fs.existsSync(`${socketPath}.json`));
-  if (meshEnabled && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
+  if (meshEnabled && !isObserveHost && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
     if (fastHookMode) {
       if (!meshSocketExists) {
         spawnDetachedHookHelper(
@@ -2398,7 +2430,7 @@ export async function runAgentHook({
           reqPath: "/v1/hook-tick",
           body: {
             presence: presencePayload,
-            ack: wantsInbox,
+            ack: wantsInbox && !isObserveHost,
             include_peers: event === "session-start" && !isSessionResume,
             include_delta: event === "prompt",
           },
@@ -2406,7 +2438,7 @@ export async function runAgentHook({
         })
           .then((r) => (r.status === 200 ? r.body : null))
           .catch(() => {
-            if (fastHookMode && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
+            if (fastHookMode && !isObserveHost && event === "session-start" && env?.HIVRA_MESH_NO_AUTOSTART !== "1") {
               spawnDetachedHookHelper(
                 ["mesh", "start", "--socket", socketPath, "--state-dir", effectiveCliDir],
                 { env: { ...env, HOME: homeDir } },

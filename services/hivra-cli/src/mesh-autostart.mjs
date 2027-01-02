@@ -327,8 +327,8 @@ export function enableMeshAutostart({
 
     fs.mkdirSync(unitDir, { recursive: true, mode: 0o755 });
     fs.mkdirSync(cfg.logDir, { recursive: true, mode: 0o700 });
+    assertNoSymlinkAncestorsUnderHome(homeDir, cfg.logDir, "mesh log directory");
     try {
-      assertNoSymlinkAncestorsUnderHome(homeDir, cfg.logDir, "mesh log directory");
       fs.chmodSync(cfg.logDir, 0o700);
     } catch {
       // Ignore on platforms without POSIX chmod.

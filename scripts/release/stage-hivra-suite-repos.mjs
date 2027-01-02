@@ -1950,6 +1950,30 @@ test("hivra-mesh serve starts live Unix-socket daemon, answers status/peers, and
     );
     assert.equal(linkDry.ok, true);
 
+    // Issue #1767 Round 3: HIVRA_WAKE_TIER_CAP=observe blocks mutating hivra-mesh commands while keeping peek allowed
+    const observeEnv = { ...process.env, HOME: tmpDir, HIVRA_WAKE_TIER_CAP: "observe" };
+    for (const blockedArgs of [
+      ["inbox", "--ack", "--socket", sockPath, "--home", tmpDir, "--json"],
+      ["send", "latest", "blocked", "--socket", sockPath, "--home", tmpDir, "--json"],
+      ["ask", "latest", "blocked", "--socket", sockPath, "--home", tmpDir, "--json"],
+      ["alias", "set", "blocked", "latest", "--socket", sockPath, "--home", tmpDir, "--json"],
+      ["stop", "--socket", sockPath, "--home", tmpDir, "--json"],
+    ]) {
+      const blockedRes = spawnSync(process.execPath, [MESH_BIN, ...blockedArgs], {
+        encoding: "utf8",
+        env: observeEnv,
+      });
+      assert.equal(blockedRes.status, 1, \`Expected observe cap to block hivra-mesh \${blockedArgs.join(" ")}\`);
+      assert.equal(JSON.parse(blockedRes.stdout).code, "permission_denied");
+    }
+    const observePeek = spawnSync(
+      process.execPath,
+      [MESH_BIN, "inbox", "--socket", sockPath, "--home", tmpDir, "--json"],
+      { encoding: "utf8", env: observeEnv },
+    );
+    assert.equal(observePeek.status, 0, observePeek.stderr);
+    assert.equal(JSON.parse(observePeek.stdout).ok, true);
+
     // Verify standalone stdio MCP server answers initialize + tools/list + mesh_list
     const mcpRes = spawnSync(
       process.execPath,

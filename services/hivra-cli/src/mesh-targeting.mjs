@@ -24,6 +24,7 @@ import {
 import { SAFE_SESSION_REF_RE } from "./mesh-daemon.mjs";
 import { discoverLocalSessionsWithMeta, findLocalSessionById } from "./mesh-sessions.mjs";
 import { findTccLinkedSkillEntries, resolvesToMacOsTccPath } from "./mesh-wake.mjs";
+import { readAgentPolicy } from "./session-bridge.mjs";
 
 export { isVirtualTargetNeedle };
 export const MESH_SNAPSHOT_TTL_MS = 5 * 60 * 1000;
@@ -63,6 +64,9 @@ export function saveMeshLsSnapshot(
 ) {
   let tmp = null;
   try {
+    if (readAgentPolicy({ homeDir, env })?.wakeTierCap === "observe") {
+      return false;
+    }
     const targetPath = resolveSnapshotPath({ cliDir, homeDir, env });
     const parentDir = path.dirname(targetPath);
     if (isSymlinkSafe(parentDir)) return false;
@@ -169,13 +173,13 @@ function peerMatchesCwd(entry, cwd) {
   return Boolean(label && cwdBase && label === cwdBase && label !== "workspace");
 }
 
-function sessionToCandidatePeer(session, { homeDir = os.homedir(), env = process.env } = {}) {
+function sessionToCandidatePeer(session, { homeDir = os.homedir() } = {}) {
   const safeCwd = session.cwd || undefined;
   const peerId = deriveLocalPeerId({
     runtime: session.runtime,
     cwd: safeCwd || homeDir,
     sessionRef: session.session_id,
-    env,
+    env: {},
   });
   return {
     peer_id: peerId,
@@ -340,6 +344,10 @@ export async function resolveMeshTarget(
     if (!s) return true;
     if (!fromPeerId) return false;
     if (s.peer_id && s.peer_id === fromPeerId) return true;
+    // Cloud peers live on another machine — never treat them as the local caller.
+    if (s.location === "cloud" || String(s.peer_id || "").trim().toLowerCase().startsWith("cloud:")) {
+      return false;
+    }
     const sid = String(s.session_id || s.session_ref || "").trim().toLowerCase();
     if (sid && selfSessionIds.has(sid)) return true;
     if (fromPeerRuntime && fromPeerSessionSuffix) {
@@ -358,13 +366,17 @@ export async function resolveMeshTarget(
         }
       }
     }
-    const derived = deriveLocalPeerId({
-      runtime: s.runtime,
-      cwd: s.cwd || s.repo_root || homeDir,
-      sessionRef: s.session_id || s.session_ref,
-      env,
-    });
-    if (derived === fromPeerId) return true;
+    // Only derive a fallback peer_id for unregistered session candidates carrying their own session_id/session_ref,
+    // and pass env: {} so we never substitute the caller's ambient env session ID onto another peer.
+    if (!s.peer_id && sid) {
+      const derived = deriveLocalPeerId({
+        runtime: s.runtime,
+        cwd: s.cwd || s.repo_root || homeDir,
+        sessionRef: s.session_id || s.session_ref,
+        env: {},
+      });
+      if (derived === fromPeerId) return true;
+    }
     return false;
   };
 
@@ -529,7 +541,7 @@ export async function resolveMeshTarget(
                 runtime: entry.runtime,
                 cwd: entry.repo_root || homeDir,
                 sessionRef: entry.session_ref,
-                env,
+                env: {},
               }),
         runtime: entry.runtime,
         location: "local",
@@ -844,7 +856,7 @@ export async function runMeshDoctor({
 
   // 4. macOS TCC-protected skill symlinks check
   if (platform === "darwin") {
-    const tccSkills = findTccLinkedSkillEntries(homeDir);
+    const tccSkills = findTccLinkedSkillEntries(homeDir, { env });
     checks.push({
       id: "macos-tcc-skills",
       name: "macOS launchd TCC skill safety",

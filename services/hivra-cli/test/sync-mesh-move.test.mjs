@@ -8103,3 +8103,524 @@ test("Issue #1767 Round 2: WakeManager propagates HIVRA_WAKE_TIER_CAP, darwin TC
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Issue #1767 Round 3: mesh restart omitted homeDir, isSelfSession cloud/sibling peers, fetchPeerArtifact cleanOutputPath & observe noDiskWrite, APFS/Private shadow-HOME, and CLI observe cap", async () => {
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const http = await import("node:http");
+  const { runCli } = await import("../src/cli.mjs");
+  const { callHubTool } = await import("../src/mcp-server.mjs");
+  const { writeAgentPolicy } = await import("../src/session-bridge.mjs");
+  const { resolveMeshTarget } = await import("../src/mesh-targeting.mjs");
+  const {
+    fetchPeerArtifact,
+    reportPresence,
+    sendPeerMessage,
+    readPeerInbox,
+    sharePeerArtifact,
+  } = await import("../src/mesh-client.mjs");
+  const { startMeshDaemon } = await import("../src/mesh-daemon.mjs");
+  const {
+    WakeManager,
+    findTccLinkedSkillEntries,
+    prepareTccSafeWakeHome,
+    resolvesToMacOsTccPath,
+  } = await import("../src/mesh-wake.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hivra-1767-r3-"));
+  const homeDir = path.join(tmpDir, "home");
+  const cliDir = path.join(homeDir, ".hivra");
+  const workDir = path.join(homeDir, "my-repo");
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const sock = path.join(tmpDir, "mesh.sock");
+  const captureOut = () => {
+    let text = "";
+    return {
+      stream: { write(chunk) { text += String(chunk); return true; } },
+      read: () => text,
+    };
+  };
+
+  let daemon = null;
+  let mockDlServer = null;
+  try {
+    // 1. P1-1: runCli(["mesh", "restart", ...]) with homeDir OMITTED must not throw TypeError
+    const restartSock = path.join(tmpDir, "restart.sock");
+    const outRestart = captureOut();
+    const errRestart = captureOut();
+    const restartCode = await runCli(["mesh", "restart", "--socket", restartSock, "--json"], {
+      cliDir,
+      stdout: outRestart.stream,
+      stderr: errRestart.stream,
+      env: { ...process.env, HOME: homeDir, HIVRA_MESH_SOCKET: restartSock },
+    });
+    assert.equal(restartCode, 0, `mesh restart with omitted homeDir should exit 0, got stderr=${errRestart.read()} stdout=${outRestart.read()}`);
+    const restartPayload = JSON.parse(outRestart.read());
+    assert.equal(restartPayload.ok, true);
+    assert.equal(restartPayload.restarted, true);
+    // Stop the daemon started by restart
+    await runCli(["mesh", "stop", "--socket", restartSock, "--json"], {
+      cliDir,
+      stdout: captureOut().stream,
+      stderr: captureOut().stream,
+    });
+
+    // Start live test daemon for targeting, artifact, alias, and observe-cap checks
+    daemon = await startMeshDaemon({
+      socketPath: sock,
+      cliDir,
+      homeDir,
+      enableCloudBridge: false,
+      enablePersistence: false,
+    });
+
+    // 2. P1-2: isSelfSession must NOT drop cloud peers or distinct sibling local Antigravity peers lacking session_ref
+    const fromPeerId = "local:antigravity:my-repo:12345678";
+    const callerEnv = { ANTIGRAVITY_CONVERSATION_ID: "conv_12345678" };
+    daemon.store.replaceCloudPeers([
+      {
+        peer_id: "cloud:antigravity:my-repo:99999999",
+        runtime: "antigravity",
+        location: "cloud",
+        repo_label: "my-repo",
+        state: "idle",
+        summary: "Cloud peer",
+      },
+    ]);
+    await reportPresence(
+      {
+        peer_id: "local:antigravity:my-repo:deadbeef",
+        runtime: "antigravity",
+        location: "local",
+        repo_root: workDir,
+        repo_label: "my-repo",
+        state: "idle",
+        summary: "Sibling local peer",
+      },
+      { socketPath: sock },
+    );
+    const cloudTarget = await resolveMeshTarget("latest", {
+      socketPath: sock,
+      homeDir,
+      cliDir,
+      location: "cloud",
+      fromPeerId,
+      env: callerEnv,
+      autoRegister: false,
+      discoverSessionsImpl: () => ({ sessions: [], hiddenCount: 0 }),
+    });
+    assert.equal(cloudTarget.status, "matched", "Cloud peer must not be excluded by isSelfSession");
+    assert.equal(cloudTarget.peer?.peer_id, "cloud:antigravity:my-repo:99999999");
+
+    const siblingTarget = await resolveMeshTarget("antigravity", {
+      socketPath: sock,
+      homeDir,
+      cliDir,
+      location: "local",
+      fromPeerId,
+      env: callerEnv,
+      autoRegister: false,
+      discoverSessionsImpl: () => ({ sessions: [], hiddenCount: 0 }),
+    });
+    assert.equal(siblingTarget.status, "matched", "Distinct sibling local Antigravity peer must not be excluded");
+    assert.equal(siblingTarget.peer?.peer_id, "local:antigravity:my-repo:deadbeef");
+
+    // Still excludes caller's own offline Antigravity session
+    const offlineSelf = await resolveMeshTarget("antigravity", {
+      socketPath: sock,
+      homeDir,
+      cliDir,
+      location: "local",
+      fromPeerId,
+      env: callerEnv,
+      autoRegister: false,
+      discoverSessionsImpl: () => ({
+        sessions: [{ runtime: "antigravity", session_id: "conv_12345678", cwd: null, title: "Self thread" }],
+        hiddenCount: 0,
+      }),
+    });
+    assert.equal(offlineSelf.peer?.peer_id, "local:antigravity:my-repo:deadbeef");
+
+    // 3. P2-3: alias set preserves structured cloud_location_required across CLI and MCP
+    daemon.store.replaceCloudPeers([
+      {
+        peer_id: "cloud:claude-code:billing-svc:aa11bb22",
+        runtime: "claude-code",
+        location: "cloud",
+        repo_label: "billing-svc",
+        state: "idle",
+        summary: "Cloud billing",
+      },
+    ]);
+    const outAliasCli = captureOut();
+    const aliasCliCode = await runCli(["mesh", "alias", "set", "bill", "billing-svc", "--socket", sock, "--json"], {
+      homeDir,
+      cliDir,
+      stdout: outAliasCli.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(aliasCliCode, 1);
+    const aliasCliJson = JSON.parse(outAliasCli.read());
+    assert.equal(aliasCliJson.code, "cloud_location_required");
+    assert.ok(Array.isArray(aliasCliJson.candidates) && aliasCliJson.candidates.length >= 1);
+
+    const aliasMcpRes = await callHubTool(
+      "hivra_peer_alias",
+      { action: "set", alias: "bill", peer_id: "billing-svc" },
+      { homeDir, cliDir, env: { ...process.env, HIVRA_MESH_SOCKET: sock } },
+    );
+    assert.equal(aliasMcpRes.isError, true);
+    const aliasMcpJson = JSON.parse(aliasMcpRes.content[0].text);
+    assert.equal(aliasMcpJson.code, "cloud_location_required");
+    assert.ok(Array.isArray(aliasMcpJson.candidates) && aliasMcpJson.candidates.length >= 1);
+
+    // 4. P1-3: fetchPeerArtifact inline-text branch uses cleanOutputPath
+    const sharedInline = await sharePeerArtifact(
+      {
+        name: "note.txt",
+        content: "hello-inline",
+        fromPeerId: "local:antigravity:my-repo:deadbeef",
+        cwd: workDir,
+        localOnly: true,
+      },
+      { socketPath: sock },
+    );
+    const inlineId = sharedInline.artifact.artifact_id;
+    const prevCwd = process.cwd();
+    process.chdir(workDir);
+    try {
+      const wsRes = await fetchPeerArtifact(inlineId, { outputPath: "   ", socketPath: sock });
+      assert.equal(wsRes.saved_path, undefined, "Whitespace-only outputPath must not save a file");
+      assert.equal(fs.existsSync(path.join(workDir, "   ")), false, "Must not create literal whitespace file");
+
+      if (process.platform !== "win32") {
+        const victim = path.join(workDir, "victim.txt");
+        fs.writeFileSync(victim, "KEEP", "utf8");
+        const paddedLink = path.join(workDir, "padded.txt ");
+        fs.symlinkSync(victim, paddedLink);
+        const padRes = await fetchPeerArtifact(inlineId, { outputPath: `${path.join(workDir, "padded.txt")} `, socketPath: sock });
+        assert.equal(padRes.saved_path, path.join(workDir, "padded.txt"));
+        assert.equal(fs.readFileSync(path.join(workDir, "padded.txt"), "utf8"), "hello-inline");
+        assert.equal(fs.lstatSync(paddedLink).isSymbolicLink(), true, "Trailing-space symlink must remain untouched");
+        assert.equal(fs.readFileSync(victim, "utf8"), "KEEP");
+      }
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // 5. P1-5: HIVRA_WAKE_TIER_CAP=observe blocks mutating hivra & hivra-mesh CLI commands and binary cloud disk writes
+    writeAgentPolicy("workspace-coop", { homeDir });
+    const observeEnv = { ...process.env, HOME: homeDir, HIVRA_MESH_SOCKET: sock, HIVRA_WAKE_TIER_CAP: "observe" };
+    const targetPeer = "local:antigravity:my-repo:deadbeef";
+    await sendPeerMessage(
+      { fromPeerId: "local:claude-code:app:11112222", toPeerId: targetPeer, body: "keep-unread", cwd: workDir, withGit: false, ping: false },
+      { socketPath: sock },
+    );
+
+    const outInboxAck = captureOut();
+    const inboxAckCode = await runCli(["peer", "inbox", targetPeer, "--ack", "--socket", sock, "--json"], {
+      homeDir,
+      cliDir,
+      env: observeEnv,
+      stdout: outInboxAck.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(inboxAckCode, 1, "HIVRA_WAKE_TIER_CAP=observe must block hivra peer inbox --ack");
+    assert.equal(JSON.parse(outInboxAck.read()).code, "permission_denied");
+    const afterDenied = await readPeerInbox(targetPeer, { ack: false, socketPath: sock });
+    assert.equal(afterDenied.messages.length, 1, "Unread message must remain intact after blocked --ack");
+
+    // Peek (without --ack) remains allowed under observe cap
+    const outInboxPeek = captureOut();
+    const inboxPeekCode = await runCli(["peer", "inbox", targetPeer, "--socket", sock, "--json"], {
+      homeDir,
+      cliDir,
+      env: observeEnv,
+      stdout: outInboxPeek.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(inboxPeekCode, 0, "Read-only inbox peek must stay allowed in observe mode");
+    assert.equal(JSON.parse(outInboxPeek.read()).messages.length, 1);
+
+    // Block send, ask, alias set, fetch --out, stop, invite, setup, features, uninstall, agents under observe wake cap
+    for (const argv of [
+      ["mesh", "send", targetPeer, "blocked", "--socket", sock, "--json"],
+      ["mesh", "ask", targetPeer, "blocked", "--socket", sock, "--json"],
+      ["mesh", "alias", "set", "x", targetPeer, "--socket", sock, "--json"],
+      ["mesh", "invite", "claude", "--socket", sock, "--json"],
+      ["peer", "fetch", inlineId, "--out", path.join(workDir, "blocked.txt"), "--socket", sock, "--json"],
+      ["mesh", "stop", "--socket", sock, "--json"],
+      ["setup", "--tier", "fleet-operator", "--json"],
+      ["features", "enable", "mcp-server", "--tier", "fleet-operator", "--json"],
+      ["features", "disable", "agent-mesh", "--json"],
+      ["features", "reset", "--json"],
+      ["uninstall", "--json"],
+      ["agents", "install", "--tier", "fleet-operator", "--json"],
+      ["agents", "invite", "claude", "--json"],
+      ["agents", "uninstall", "--json"],
+      ["cli", "install", "--dry-run", "--json"],
+    ]) {
+      const o = captureOut();
+      const c = await runCli(argv, { homeDir, cliDir, env: observeEnv, stdout: o.stream, stderr: captureOut().stream });
+      assert.equal(c, 1, `Expected permission_denied for hivra ${argv.join(" ")}`);
+      assert.equal(JSON.parse(o.read()).code, "permission_denied");
+    }
+    assert.equal(fs.existsSync(path.join(workDir, "blocked.txt")), false);
+
+    // Stopped-daemon observe write check must return permission_denied immediately (before ensureMeshDaemon)
+    const stoppedSock = path.join(tmpDir, "stopped.sock");
+    const stoppedStartMs = Date.now();
+    const outStoppedSend = captureOut();
+    const stoppedSendCode = await runCli(["mesh", "send", targetPeer, "blocked", "--socket", stoppedSock, "--json"], {
+      homeDir,
+      cliDir,
+      env: observeEnv,
+      stdout: outStoppedSend.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(stoppedSendCode, 1);
+    assert.equal(JSON.parse(outStoppedSend.read()).code, "permission_denied");
+    assert.ok(Date.now() - stoppedStartMs < 2000, "Observe denial on stopped daemon must not stall in ensureMeshDaemon");
+    assert.equal(fs.existsSync(stoppedSock), false, "Stopped daemon must not be spawned on observe-denied command");
+
+    // hivra hook must skip under HIVRA_WAKE_TIER_CAP=observe without draining inbox
+    const hookOut = captureOut();
+    const hookCode = await runCli(["hook", "claude", "prompt", "--cwd", workDir, "--socket", sock], {
+      homeDir,
+      cliDir,
+      env: observeEnv,
+      stdout: hookOut.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(hookCode, 0);
+    const afterHookInbox = await readPeerInbox(targetPeer, { ack: false, socketPath: sock });
+    assert.equal(afterHookInbox.messages.length, 1, "Observe wake-capped hook must not drain inbox");
+
+    // mesh ls under HIVRA_WAKE_TIER_CAP=observe must not overwrite mesh-last-ls.json on disk
+    const lsSnapPath = path.join(cliDir, "mesh-last-ls.json");
+    if (fs.existsSync(lsSnapPath)) fs.rmSync(lsSnapPath, { force: true });
+    const outObsLs = captureOut();
+    const obsLsCode = await runCli(["mesh", "ls", "--socket", sock, "--json"], {
+      homeDir,
+      cliDir,
+      env: observeEnv,
+      stdout: outObsLs.stream,
+      stderr: captureOut().stream,
+    });
+    assert.equal(obsLsCode, 0);
+    assert.equal(fs.existsSync(lsSnapPath), false, "Observe wake-capped mesh ls must not write mesh-last-ls.json");
+
+    // Cloud binary artifact download blocked under observe (noDiskWrite: true) via MCP & fetchPeerArtifact
+    let binaryDlHit = false;
+    mockDlServer = http.createServer((_req, res) => {
+      binaryDlHit = true;
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(Buffer.from([0xde, 0xad, 0xbe, 0xef]));
+    });
+    await new Promise((resolve) => mockDlServer.listen(0, "127.0.0.1", resolve));
+    const dlPort = mockDlServer.address().port;
+    const mockArtSock = path.join(tmpDir, "mock-art.sock");
+    const mockArtDaemon = http.createServer((req, res) => {
+      if (req.url === "/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, pid: process.pid }));
+        return;
+      }
+      if (req.url?.startsWith("/v1/artifacts/")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          artifact: { artifact_id: "art-bin-1", name: "dump.bin", is_binary: true, size_bytes: 4 },
+          download: { url: `http://127.0.0.1:${dlPort}/dump.bin` },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => mockArtDaemon.listen(mockArtSock, resolve));
+    try {
+      await assert.rejects(
+        () => fetchPeerArtifact("art-bin-1", { noDiskWrite: true, socketPath: mockArtSock }),
+        (err) => err?.code === "permission_denied",
+      );
+      const mcpBinRes = await callHubTool(
+        "hivra_peer_fetch_artifact",
+        { artifact_id: "art-bin-1" },
+        { homeDir, cliDir, env: { ...observeEnv, HIVRA_MESH_SOCKET: mockArtSock } },
+      );
+      assert.equal(mcpBinRes.isError, true, "MCP hivra_peer_fetch_artifact must block cloud binary disk downloads in observe mode");
+      assert.equal(JSON.parse(mcpBinRes.content[0].text).code, "permission_denied");
+      assert.equal(binaryDlHit, false, "Blocked binary download must never fetch bytes");
+    } finally {
+      await new Promise((resolve) => mockArtDaemon.close(resolve));
+    }
+
+    // 6. P1-4 + P2-4: APFS /System/Volumes/Data & mixed-case /Private/ env remapping + custom in-home TCC skill scanning
+    if (process.platform !== "win32") {
+      const macHome = path.join(tmpDir, "mac-apfs-home");
+      const customClaude = path.join(macHome, ".config", "custom-claude");
+      fs.mkdirSync(path.join(macHome, "Documents"), { recursive: true });
+      fs.mkdirSync(path.join(customClaude, "skills"), { recursive: true });
+      fs.writeFileSync(path.join(customClaude, "settings.json"), '{"custom":true}');
+      fs.symlinkSync(path.join(macHome, "Documents"), path.join(customClaude, "skills", "tcc-custom"));
+
+      // P2-4: findTccLinkedSkillEntries & prepareTccSafeWakeHome detect and isolate custom CLAUDE_CONFIG_DIR
+      const customEnv = { PATH: process.env.PATH || "/usr/bin:/bin", CLAUDE_CONFIG_DIR: customClaude };
+      const customHits = findTccLinkedSkillEntries(macHome, { env: customEnv });
+      assert.ok(customHits.some((h) => h.includes("tcc-custom")), "Must detect TCC symlink under custom in-home CLAUDE_CONFIG_DIR");
+      const prepCustom = prepareTccSafeWakeHome({ homeDir: macHome, platform: "darwin", env: customEnv });
+      try {
+        assert.equal(prepCustom.shadowed, true);
+        assert.equal(fs.existsSync(path.join(prepCustom.effectiveHome, ".config", "custom-claude", "skills", "tcc-custom")), false);
+        assert.equal(fs.existsSync(path.join(prepCustom.effectiveHome, ".config", "custom-claude", "settings.json")), true);
+      } finally {
+        prepCustom.cleanup();
+      }
+
+      // P1-4: /System/Volumes/Data and /Private/ prefixes on non-/Users/ home are remapped into shadowHome and detected as TCC
+      assert.equal(resolvesToMacOsTccPath(`/System/Volumes/Data${macHome}/Documents/secret.txt`, macHome), true);
+      assert.equal(resolvesToMacOsTccPath(`/Private${macHome}/Documents/secret.txt`, macHome), true);
+
+      let apfsEnv = null;
+      const wmApfs = new WakeManager({
+        homeDir: macHome,
+        socketPath: sock,
+        platform: "darwin",
+        env: {
+          PATH: process.env.PATH || "/usr/bin:/bin",
+          CLAUDE_CONFIG_DIR: ` /Private${customClaude} `,
+          CODEX_HOME: `/System/Volumes/Data${macHome}/.codex`,
+          XDG_CONFIG_HOME: ` ${macHome}/Documents/cfg `,
+          PWD: ` ${macHome}/Documents `,
+        },
+        buildCommand: () => ({ bin: "claude", args: ["-p", "hi"], cwd: macHome }),
+        spawnImpl: (_bin, _args, opts) => {
+          apfsEnv = opts.env;
+          const child = new EventEmitter();
+          child.pid = null;
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.kill = () => true;
+          setImmediate(() => {
+            child.stdout.end("OK");
+            child.emit("close", 0, null);
+          });
+          return child;
+        },
+      });
+      await wmApfs.enqueueWake({
+        peer: { peer_id: "local:claude:apfs", runtime: "claude-code" },
+        envelope: { message_id: "m-apfs-1", from_peer_id: "local:lead", to_peer_id: "local:claude:apfs", body: "hi" },
+        tierOverride: true,
+        sync: true,
+      }).promise;
+      assert.ok(apfsEnv?.CLAUDE_CONFIG_DIR?.startsWith(apfsEnv.HOME), `Expected padded /Private/ CLAUDE_CONFIG_DIR remapped into shadowHome, got ${apfsEnv?.CLAUDE_CONFIG_DIR}`);
+      assert.ok(apfsEnv?.CODEX_HOME?.startsWith(apfsEnv.HOME), `Expected /System/Volumes/Data CODEX_HOME remapped into shadowHome, got ${apfsEnv?.CODEX_HOME}`);
+      assert.equal(apfsEnv?.XDG_CONFIG_HOME, undefined, "Leading-space TCC XDG_CONFIG_HOME must be scrubbed");
+      assert.equal(apfsEnv?.HIVRA_WAKE_TIER_CAP, "observe", "Non-string truthy tierOverride must fail closed to observe");
+
+      // Auditor Pass 1 regressions: (a) FILTER_SKILLS leaf not clobbered by CODEX_HOME=$HOME/.claude/skills;
+      // (b) mixed-case custom config dir keys match shadowTree; (c) /Private & /System/Volumes/Data symlink escapes rejected
+      const claudePack = path.join(macHome, ".claude", "skills", "pack");
+      fs.mkdirSync(claudePack, { recursive: true });
+      fs.symlinkSync(path.join(macHome, "Documents"), path.join(claudePack, "bad-nested"));
+      const mixedDir = path.join(macHome, "MyClaude");
+      fs.mkdirSync(path.join(mixedDir, "skills"), { recursive: true });
+      fs.symlinkSync(path.join(macHome, "Documents"), path.join(mixedDir, "skills", "bad-mixed"));
+      const outsideDir = path.join(tmpDir, "outside-escape");
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.symlinkSync(outsideDir, path.join(macHome, "escape-link"));
+
+      const prepNoClobber = prepareTccSafeWakeHome({
+        homeDir: macHome,
+        platform: "darwin",
+        env: {
+          CLAUDE_CONFIG_DIR: fs.existsSync(path.join(macHome, "MYCLAUDE"))
+            ? path.join(macHome, "MYCLAUDE")
+            : path.join(macHome, "MyClaude"),
+          CODEX_HOME: path.join(macHome, ".claude", "skills"),
+        },
+      });
+      try {
+        assert.equal(prepNoClobber.shadowed, true);
+        assert.equal(
+          fs.existsSync(path.join(prepNoClobber.effectiveHome, ".claude", "skills", "pack", "bad-nested")),
+          false,
+          "CODEX_HOME=$HOME/.claude/skills must not clobber FILTER_SKILLS leaf",
+        );
+        assert.equal(
+          fs.existsSync(path.join(prepNoClobber.effectiveHome, "MyClaude", "skills", "bad-mixed")),
+          false,
+          "Mixed-case custom config dir must still filter TCC skill symlinks",
+        );
+      } finally {
+        prepNoClobber.cleanup();
+      }
+
+      let escapeEnv = null;
+      const wmEscape = new WakeManager({
+        homeDir: macHome,
+        socketPath: sock,
+        platform: "darwin",
+        env: {
+          PATH: process.env.PATH || "/usr/bin:/bin",
+          CLAUDE_CONFIG_DIR: `/Private${macHome}/escape-link`,
+          CODEX_HOME: `/System/Volumes/Data${macHome}/escape-link`,
+        },
+        buildCommand: () => ({ bin: "claude", args: ["-p", "hi"], cwd: macHome }),
+        spawnImpl: (_bin, _args, opts) => {
+          escapeEnv = opts.env;
+          const child = new EventEmitter();
+          child.pid = null;
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.kill = () => true;
+          setImmediate(() => {
+            child.stdout.end("OK");
+            child.emit("close", 0, null);
+          });
+          return child;
+        },
+      });
+      await wmEscape.enqueueWake({
+        peer: { peer_id: "local:claude:escape", runtime: "claude-code" },
+        envelope: { message_id: "m-escape-1", from_peer_id: "local:lead", to_peer_id: "local:claude:escape", body: "hi" },
+        sync: true,
+      }).promise;
+      assert.equal(escapeEnv?.CLAUDE_CONFIG_DIR?.startsWith(escapeEnv.HOME), false, "/Private symlink escape must not be remapped into shadowHome");
+      assert.equal(escapeEnv?.CODEX_HOME?.startsWith(escapeEnv.HOME), false, "/System/Volumes/Data symlink escape must not be remapped into shadowHome");
+
+      // Quinn P2-3: EACCES skill entry recorded by scanDirForTccHits must be skipped (not symlinked) in mirrorSkillsDir
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        const eaccesHome = path.join(tmpDir, "mac-eacces-home");
+        const skillsDir = path.join(eaccesHome, ".claude", "skills");
+        const lockedSkill = path.join(skillsDir, "locked-skill");
+        const okSkill = path.join(skillsDir, "ok-skill");
+        fs.mkdirSync(lockedSkill, { recursive: true });
+        fs.mkdirSync(okSkill, { recursive: true });
+        fs.writeFileSync(path.join(okSkill, "SKILL.md"), "# ok\n");
+        fs.chmodSync(lockedSkill, 0o000);
+        try {
+          const eaccesHits = findTccLinkedSkillEntries(eaccesHome, { env: {} });
+          assert.ok(eaccesHits.some((h) => h.endsWith("locked-skill")), "scanDirForTccHits must record EACCES dir");
+          const prepEacces = prepareTccSafeWakeHome({ homeDir: eaccesHome, platform: "darwin", env: {} });
+          try {
+            assert.equal(prepEacces.shadowed, true);
+            assert.equal(fs.existsSync(path.join(prepEacces.effectiveHome, ".claude", "skills", "locked-skill")), false, "EACCES skill dir must not be symlinked into shadowHome");
+            assert.equal(fs.existsSync(path.join(prepEacces.effectiveHome, ".claude", "skills", "ok-skill")), true, "Healthy sibling skill must still be symlinked");
+          } finally {
+            prepEacces.cleanup();
+          }
+        } finally {
+          fs.chmodSync(lockedSkill, 0o700);
+        }
+      }
+    }
+  } finally {
+    if (daemon) await daemon.stop().catch(() => {});
+    if (mockDlServer) await new Promise((resolve) => mockDlServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

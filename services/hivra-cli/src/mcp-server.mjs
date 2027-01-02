@@ -2850,8 +2850,8 @@ export async function callHubTool(
           }
           return toolResult(res);
         } catch (err) {
-          if (err?.code === "ambiguous_peer") {
-            return toolResult({ ok: false, code: "ambiguous_peer", error: err.message, candidates: err.candidates || [] }, true);
+          if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+            return toolResult({ ok: false, code: err.code, error: err.message, candidates: err.candidates || [] }, true);
           }
           throw err;
         }
@@ -2924,8 +2924,8 @@ export async function callHubTool(
           }
           return toolResult({ ...res, target: resolved.peer, auto_registered: Boolean(resolved.autoRegistered) });
         } catch (err) {
-          if (err?.code === "ambiguous_peer") {
-            return toolResult({ ok: false, code: "ambiguous_peer", error: err.message, candidates: err.candidates || [] }, true);
+          if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+            return toolResult({ ok: false, code: err.code, error: err.message, candidates: err.candidates || [] }, true);
           }
           throw err;
         }
@@ -3215,11 +3215,21 @@ export async function callHubTool(
         await ensureMeshDaemon({ socketPath, cliDir: effectiveCliDir, homeDir, env });
         const cleanOutputPath =
           typeof args?.output_path === "string" && args.output_path.trim() ? args.output_path.trim() : undefined;
-        const res = await fetchPeerArtifact(String(args?.artifact_id || ""), {
-          outputPath: cleanOutputPath,
-          socketPath,
-        });
-        return toolResult(res);
+        const policy = sessionBridge.readAgentPolicy(bridgeOpts);
+        const observeOnly = Boolean(policy?.exists && policy.tier === "observe");
+        try {
+          const res = await fetchPeerArtifact(String(args?.artifact_id || ""), {
+            outputPath: cleanOutputPath,
+            noDiskWrite: observeOnly,
+            socketPath,
+          });
+          return toolResult(res);
+        } catch (err) {
+          if (err?.code === "permission_denied") {
+            return toolResult({ ok: false, code: "permission_denied", tier: policy?.tier || "observe", error: err.message }, true);
+          }
+          throw err;
+        }
       }
       case "hivra_peer_alias": {
         const socketPath = resolveMeshSocketPath({ homeDir, env });
@@ -3241,8 +3251,8 @@ export async function callHubTool(
             );
             return toolResult(res);
           } catch (err) {
-            if (err?.code === "ambiguous_peer") {
-              return toolResult({ ok: false, code: "ambiguous_peer", error: err.message, candidates: err.candidates || [] }, true);
+            if (err?.code === "ambiguous_peer" || err?.code === "cloud_location_required" || err?.code === "location_mismatch") {
+              return toolResult({ ok: false, code: err.code, error: err.message, candidates: err.candidates || [] }, true);
             }
             throw err;
           }
