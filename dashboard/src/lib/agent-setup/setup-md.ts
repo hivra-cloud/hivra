@@ -35,7 +35,7 @@ For example, Claude Code on Hivra credits: ${exampleLink}
 
 - \`inference=venice\` selects Hivra credits. Leave \`inference\` out to let them choose from the options on Launch.
 - Open the link in their browser if you can (\`open <url>\` on macOS, \`xdg-open <url>\` on Linux, \`start <url>\` on Windows). Otherwise print it and ask them to open it.
-- Tell them: sign in or create an account, check the choices, press Launch. Setup takes a few minutes and the agent's page shows progress. Their agent then appears under Agents at ${origin}/dashboard/agents.`;
+- Tell them: sign in or create an account, check the choices, press Launch. Setup finishes once provisioning completes and the agent's page shows progress. Their agent then appears under Agents at ${origin}/dashboard/agents.`;
 
   const handshakeFlow = `### 2a. Start a setup request
 
@@ -69,9 +69,9 @@ curl -sS <pollUrl> -H '${SETUP_TOKEN_HEADER}: <pollSecret>'
 
 | status | what it means | what to do |
 | --- | --- | --- |
-| \`waiting_for_person\` | They haven't opened the link yet | Keep polling. After a few minutes, remind them once. |
+| \`waiting_for_person\` | They haven't opened the link yet | Keep polling. If it stays here after several polls, remind them once. |
 | \`waiting_for_launch\` | They opened it and are choosing | Keep polling. They have ${SETUP_LAUNCH_MINUTES} minutes to press Launch. |
-| \`starting\` | The agent is being set up on its computer | Keep polling. This usually takes a few minutes. |
+| \`starting\` | The agent is being set up on its computer | Keep polling until provisioning completes. |
 | \`ready\` | The agent is running | Stop. Give them \`data.agent.url\` and go to step 3. |
 | \`failed\` | The agent did not start | Stop. Give them \`data.agent.url\`; its page says why and has Try again. |
 | \`expired\` | The link timed out or nothing was launched | Stop. Offer to start a new setup request. |
@@ -127,6 +127,8 @@ Tell them in two or three sentences what you set up, the link to open it, and th
 
 - Agents: ${origin}/agents
 - Pricing: ${origin}/pricing
+- Machine-readable overview: ${origin}/hivra.txt
+- Remote MCP discovery card: ${origin}/.well-known/mcp/server-card.json
 - Everything else: ${origin}/llms.txt
 `;
 }
